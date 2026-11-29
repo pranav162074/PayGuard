@@ -34,10 +34,44 @@ export class CheckoutError extends Error {
   }
 }
 
-async function call(path: string, init?: RequestInit): Promise<CheckoutData> {
-  let res: Response;
+const DEVICE_KEY = "payguard_device";
+
+/**
+ * A random id this browser keeps, so the risk engine can tell "the same device, ten cards"
+ * from ten different customers. Not a fingerprint: it's random, and clearing site data
+ * resets it. Without storage (private mode), there's none.
+ */
+export function deviceId(
+  storage: Pick<Storage, "getItem" | "setItem"> | null = safeStorage(),
+): string | null {
+  if (!storage) return null;
   try {
-    res = await fetch(path, init);
+    let id = storage.getItem(DEVICE_KEY);
+    if (!id || !/^[A-Za-z0-9_-]{8,100}$/.test(id)) {
+      id = crypto.randomUUID().replaceAll("-", "");
+      storage.setItem(DEVICE_KEY, id);
+    }
+    return id;
+  } catch {
+    return null;
+  }
+}
+
+function safeStorage(): Storage | null {
+  try {
+    return typeof localStorage === "undefined" ? null : localStorage;
+  } catch {
+    return null;
+  }
+}
+
+async function call(path: string, init: RequestInit = {}): Promise<CheckoutData> {
+  let res: Response;
+  const device = deviceId();
+  const headers = new Headers(init.headers);
+  if (device) headers.set("X-PayGuard-Device", device);
+  try {
+    res = await fetch(path, { ...init, headers });
   } catch {
     throw new CheckoutError("Couldn't reach the payment server. Check your connection.", 0);
   }

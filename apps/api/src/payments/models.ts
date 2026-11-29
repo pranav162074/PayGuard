@@ -33,6 +33,12 @@ export const paymentIntentSchema = new Schema(
       phone: { type: String, default: null },
     },
     metadata: { type: Map, of: String, default: {} },
+    // The risk engine's latest decision on paying this (src/risk)
+    risk: {
+      decision: { type: String, enum: ["allow", "review", "block", null], default: null },
+      decisionId: { type: String, default: null },
+      assessedAt: { type: Date, default: null },
+    },
     fee: { type: Number, default: null }, // our fee, set when the payment succeeds
     // Refunded so far, including refunds still in progress: reserved atomically when a refund
     // starts, so concurrent refunds can never add up to more than the payment
@@ -70,6 +76,11 @@ paymentIntentSchema.index(
 paymentIntentSchema.index(
   { "gateway.orderId": 1 },
   { unique: true, partialFilterExpression: { "gateway.orderId": { $type: "string" } } },
+);
+// The risk engine's "returning customer" feature
+paymentIntentSchema.index(
+  { merchantId: 1, "customer.email": 1, status: 1 },
+  { partialFilterExpression: { "customer.email": { $type: "string" } } },
 );
 // Reconciliation matches Razorpay's payments by id
 paymentIntentSchema.index(

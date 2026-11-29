@@ -1,3 +1,4 @@
+import type { Redis } from "ioredis";
 import type { Connection } from "mongoose";
 
 import type { Config } from "../config.js";
@@ -14,6 +15,8 @@ export type RouteDeps = {
   mongo: Connection;
   models: Models;
   rateLimiter: RateLimiter;
+  /** The app's Redis (risk velocity counters) */
+  redis: Redis;
   /** Razorpay clients per mode (null when that mode has no keys). */
   gateways: Gateways;
   /** Queueing deliveries to merchants' webhook endpoints. */

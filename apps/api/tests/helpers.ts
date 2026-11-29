@@ -52,6 +52,23 @@ export type TestApp = {
   close: () => Promise<void>;
 };
 
+// Dropping the database rebuilds every index, and on a replica set each index build waits
+// for a majority commit: seconds per test on Docker for Windows. So the database is dropped
+// once per test file (stale indexes from older code can't linger), and between tests only
+// the documents are deleted; the indexes stay, and ensureIndexes() finds them in place.
+let droppedThisFile = false;
+
+async function resetDatabase(mongo: Connection): Promise<void> {
+  if (!droppedThisFile) {
+    await mongo.dropDatabase();
+    droppedThisFile = true;
+    return;
+  }
+  if (!mongo.db) throw new Error("MongoDB isn't connected");
+  const collections = await mongo.db.collections();
+  await Promise.all(collections.map((collection) => collection.deleteMany({})));
+}
+
 export async function startTestApp(
   options: {
     config?: Partial<Config>;
@@ -63,7 +80,7 @@ export async function startTestApp(
 ): Promise<TestApp> {
   const config = testConfig(options.config);
   const mongo = await connectMongo(config.mongoUrl);
-  await mongo.dropDatabase();
+  await resetDatabase(mongo);
   const redis = createRedis(config.redisUrl, () => undefined);
   await redis.connect();
   await redis.flushdb();
