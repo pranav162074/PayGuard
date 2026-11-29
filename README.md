@@ -249,6 +249,47 @@ payment change + payment_events row      one MongoDB transaction: the outbox
 
 These are dashboard endpoints (a logged-in user): API keys can take payments but can't redirect where the money's notifications go.
 
+## Fraud: the risk engine
+
+Every payment attempt is decided **allow**, **review** or **block** when the customer opens checkout, before a Razorpay order exists, so a blocked attempt never reaches the gateway ([`risk/`](apps/api/src/risk/engine.ts)). A block answers `402 payment_blocked` with no reasons: telling a fraudster which rule caught them helps them. Review lets the payment through and marks it for a person to check (the review queue comes in #12). Simulated payments (`test_actions`) are decided the same way, with `customer_context` to play the customer.
+
+**What it looks at**, fetched in parallel:
+
+- **Velocity** from Redis, as **sliding windows** (sorted sets of attempts scored by time, trimmed, added to and counted by one Lua script, atomically): attempts per IP, per device and per email over 10 minutes / 1 hour / 24 hours; amount per email per day; distinct emails per device, devices per email, IPs per email; blocked attempts per IP. Fixed buckets reset on the minute and let 2× the limit through across a boundary; sliding windows can't be gamed that way. All of one attempt's counters go in **one pipelined round trip**, under keys hashed so Redis never holds customers' emails, and expiring with their windows.
+- **Device:** the checkout keeps a random id in the browser and sends it (`X-PayGuard-Device`). It's not a fingerprint: it's random, and clearing site data resets it.
+- **Amount anomalies:** a running mean and variance (Welford's method, in Redis) of log-amounts per merchant, updated only by allowed payments so fraud can't shift what's "normal". An amount 3 standard deviations out is unusual (after 20 payments; before that, too little is known).
+- **History:** whether this email has paid the merchant before. Plus the email's domain (throwaway-mailbox domains), private/reserved IPs, hour of day in India.
+- **Block and allow lists** per merchant: email, email domain, phone, IP, IP range (CIDR), device; optionally expiring. Allow-listed customers skip the rules; block-listed ones are blocked whatever else.
+
+**Rules** are small JSON conditions over those features, so merchants can write their own without running code:
+
+```json
+{
+  "id": "big-new-customer",
+  "name": "Big first payment",
+  "action": "review",
+  "when": {
+    "all": [
+      { "field": "customer.successful_payments", "op": "==", "value": 0 },
+      { "field": "amount", "op": ">=", "value": 5000000 }
+    ]
+  }
+}
+```
+
+A rule is validated when saved, against the feature list with its types: an unknown field, or comparing an email to a number, is a `422` then, not silently ignored at payment time. Combining: any block → **block**; else any review → **review**, unless an allow rule also matched (a merchant can vouch for a customer past a review, never past a block). Nine built-in rules (card testing from one IP, retrying after blocks, one device paying as many customers, unusual amounts, large first payments, throwaway emails, ...) can each be turned off. Saving is versioned with optimistic concurrency: two people editing at once get a `409`, not a silent overwrite. `POST /v1/risk/rules/test` is a dry run: what would these rules decide for these features?
+
+**Every decision is saved** with each matched rule, the values that matched it, **every feature**, the context (IP, device, user agent), the latency and the rules version: the answer to "why was I blocked?", and the training data for the model in #11. The payment intent carries `risk: { decision, decision_id }`.
+
+**Under 50 ms.** A test makes 100 decisions against real Redis and MongoDB and requires p95 under 50 ms, including saving the decision; locally it's a few milliseconds. If Redis is down or slower than `RISK_REDIS_TIMEOUT_MS` (40), velocity is unknown: the engine decides without it, says so (`degraded`), and the decision is at least `RISK_FAIL_MODE` (`review`). Payments keep flowing; a person checks what couldn't be.
+
+| Endpoint                                                                                    | Needs                            |
+| ------------------------------------------------------------------------------------------- | -------------------------------- |
+| `GET /v1/risk/rules` (built-in and own rules, the feature list), `POST /v1/risk/rules/test` | `risk:review` (owner, analyst)   |
+| `PUT /v1/risk/rules`                                                                        | `risk:manage` (owner, developer) |
+| `GET /v1/risk/lists`; `POST`, `DELETE /v1/risk/lists/{id}`                                  | `risk:review`; `risk:manage`     |
+| `GET /v1/risk/decisions?decision=review`, `GET /v1/risk/decisions/{id}`                     | `risk:review`                    |
+
 ## Reconciliation and settlements
 
 Webhooks and the reconciler keep each payment right as it happens. Once a night, a BullMQ job checks the previous day as a whole, from Razorpay's side, the way a finance team would ([`reconciliation/service.ts`](apps/api/src/reconciliation/service.ts)):

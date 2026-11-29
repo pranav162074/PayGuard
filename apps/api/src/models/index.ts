@@ -21,6 +21,15 @@ import {
   type PaymentModels,
 } from "../payments/models.js";
 import {
+  riskConfigSchema,
+  riskDecisionSchema,
+  riskListEntrySchema,
+  type RiskConfig,
+  type RiskDecision,
+  type RiskListEntry,
+  type RiskModels,
+} from "../risk/models.js";
+import {
   reconciliationRunSchema,
   reconMismatchSchema,
   settlementSchema,
@@ -148,7 +157,8 @@ export type ApiKey = InferSchemaType<typeof apiKeySchema> & { _id: Types.ObjectI
 export type Models = LedgerModels &
   PaymentModels &
   WebhookModels &
-  ReconciliationModels & {
+  ReconciliationModels &
+  RiskModels & {
     User: Model<User>;
     Merchant: Model<Merchant>;
     Membership: Model<Membership>;
@@ -213,6 +223,17 @@ export function registerModels(connection: Connection): Models {
       "reconciliation_mismatches",
     ),
     Settlement: connection.model<Settlement>("Settlement", settlementSchema, "settlements"),
+    RiskConfig: connection.model<RiskConfig>("RiskConfig", riskConfigSchema, "risk_configs"),
+    RiskListEntry: connection.model<RiskListEntry>(
+      "RiskListEntry",
+      riskListEntrySchema,
+      "risk_list_entries",
+    ),
+    RiskDecision: connection.model<RiskDecision>(
+      "RiskDecision",
+      riskDecisionSchema,
+      "risk_decisions",
+    ),
     WebhookDelivery: connection.model<WebhookDelivery>(
       "WebhookDelivery",
       webhookDeliverySchema,

@@ -6,6 +6,8 @@ import { z } from "zod";
 import { ApiError } from "../errors.js";
 import { enforce } from "../middleware/auth.js";
 import { confirmPayment, ensureOrder, type CheckoutDeps } from "../payments/checkout.js";
+import { assessAttempt } from "../risk/checkout.js";
+import { riskContextOf } from "../risk/context.js";
 import type { PaymentIntent } from "../payments/models.js";
 import { parse } from "../validation.js";
 import type { RouteDeps } from "./deps.js";
@@ -75,7 +77,14 @@ export function checkoutRouter(deps: RouteDeps): Router {
 
   router.get("/v1/checkout/:id", async (req, res) => {
     const { client_secret } = parse(secretQuery, req.query);
-    const intent = await ensureOrder(checkout, await load(req, client_secret));
+    const loaded = await load(req, client_secret);
+    // Before Razorpay sees the attempt: a blocked one never becomes an order
+    const assessed = await assessAttempt(
+      { config: deps.config, logger: deps.logger, models, redis: deps.redis },
+      loaded,
+      riskContextOf(req),
+    );
+    const intent = await ensureOrder(checkout, assessed);
     res.json(await publicJson(intent));
   });
 

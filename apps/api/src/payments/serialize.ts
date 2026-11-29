@@ -21,6 +21,10 @@ export function intentObject(intent: PaymentIntent) {
     mode: intent.mode,
     description: intent.description,
     receipt: intent.receipt,
+    // The risk engine's latest decision on paying it: allow, review or block
+    risk: intent.risk?.decision
+      ? { decision: intent.risk.decision, decision_id: intent.risk.decisionId }
+      : null,
     customer: { email: intent.customer?.email ?? null, phone: intent.customer?.phone ?? null },
     metadata: metadataOf(intent),
     fee: intent.fee ?? null,

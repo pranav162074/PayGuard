@@ -11,6 +11,8 @@ import { KEY_MODES, type KeyMode } from "../models/index.js";
 import { REFUND_REASONS, type PaymentIntent, type Refund } from "../payments/models.js";
 import { intentJson, refundJson } from "../payments/serialize.js";
 import { createRefund } from "../payments/refunds.js";
+import { assessAttempt } from "../risk/checkout.js";
+import { riskContextOf } from "../risk/context.js";
 import {
   cancelIntent,
   createIntent,
@@ -79,6 +81,17 @@ const refundListQuery = z.object({
 const testActionBody = z.strictObject({
   outcome: z.enum(["succeed", "fail"]),
   failure_reason: z.string().max(200).optional(),
+  // Who is "paying": the risk engine runs on a simulated success like on a real checkout
+  customer_context: z
+    .strictObject({
+      ip: z.string().max(45).optional(),
+      device_id: z
+        .string()
+        .regex(/^[A-Za-z0-9_-]{8,100}$/)
+        .optional(),
+      user_agent: z.string().max(300).optional(),
+    })
+    .optional(),
 });
 
 function modeOf(req: Request): KeyMode {
@@ -283,6 +296,14 @@ export function paymentsRouter(deps: RouteDeps): Router {
     }
     const intent = await load(req);
     const body = parse(testActionBody, req.body);
+    if (body.outcome === "succeed") {
+      const fallback = riskContextOf(req);
+      await assessAttempt({ config, logger, models, redis: deps.redis }, intent, {
+        ip: body.customer_context?.ip ?? fallback.ip,
+        deviceId: body.customer_context?.device_id ?? null,
+        userAgent: body.customer_context?.user_agent ?? fallback.userAgent,
+      });
+    }
     const updated =
       body.outcome === "succeed"
         ? await succeedIntent(payments, intent._id)

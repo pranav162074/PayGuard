@@ -104,6 +104,11 @@ const schema = z.object({
   RECONCILIATION_TIMEZONE: z.string().default("Asia/Kolkata"),
   // Live payments still unsettled after this many days are flagged
   SETTLEMENT_OVERDUE_DAYS: z.coerce.number().int().min(1).max(30).default(3),
+
+  // Risk engine: what to decide when velocity data is unavailable (Redis down or slower
+  // than the timeout). "review" keeps payments flowing with a person checking them.
+  RISK_FAIL_MODE: z.enum(["review", "allow"]).default("review"),
+  RISK_REDIS_TIMEOUT_MS: z.coerce.number().int().min(5).max(1000).default(40),
 });
 
 export type GatewayKeys = { keyId: string; keySecret: string };
@@ -138,6 +143,7 @@ export type Config = {
   checkoutUrl: string;
   reconcile: { intervalSeconds: number; afterSeconds: number };
   reconciliation: { cron: string | null; timezone: string; overdueDays: number };
+  risk: { failMode: "review" | "allow"; redisTimeoutMs: number };
   webhooks: {
     secretsKey: string;
     allowPrivateUrls: boolean;
@@ -242,6 +248,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
       intervalSeconds: c.RECONCILE_INTERVAL_SECONDS,
       afterSeconds: c.RECONCILE_AFTER_SECONDS,
     },
+    risk: { failMode: c.RISK_FAIL_MODE, redisTimeoutMs: c.RISK_REDIS_TIMEOUT_MS },
     reconciliation: {
       cron: c.RECONCILIATION_CRON.trim() || null,
       timezone: c.RECONCILIATION_TIMEZONE,
