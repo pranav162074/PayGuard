@@ -233,7 +233,7 @@ export type Reason = {
   rule: string;
   name: string;
   action: Decision;
-  source: "builtin" | "merchant" | "list" | "engine";
+  source: "builtin" | "merchant" | "list" | "engine" | "model";
   values: Record<string, unknown>;
 };
 

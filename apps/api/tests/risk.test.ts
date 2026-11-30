@@ -101,7 +101,7 @@ describe("deciding", () => {
       decision: "allow",
       reasons: [],
       degraded: false,
-      engineVersion: "rules-1",
+      engineVersion: "rules+model-1",
       context: { ip: "49.36.12.7", deviceId: DEVICE },
     });
     expect(saved?.features).toMatchObject({

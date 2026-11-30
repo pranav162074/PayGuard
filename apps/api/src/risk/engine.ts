@@ -25,39 +25,15 @@ import type { Config } from "../config.js";
 import type { Logger } from "../logger.js";
 import type { Models } from "../models/index.js";
 import type { PaymentIntent } from "../payments/models.js";
-import { isPublicAddress } from "../webhooks/ssrf.js";
+import { buildFeatures, domainOf, HISTORY_CAP } from "./features.js";
 import type { Decision, RiskListEntry } from "./models.js";
-import {
-  combine,
-  evaluate,
-  rulesSchema,
-  stricter,
-  type Features,
-  type Reason,
-  type Rule,
-} from "./rules.js";
+import { combine, evaluate, rulesSchema, stricter, type Reason, type Rule } from "./rules.js";
 import { NO_VELOCITY, recordOutcome, velocity, type Signals } from "./velocity.js";
+import { score, servingModels, type ModelScore } from "./model/registry.js";
+import { toVector } from "./model/vector.js";
 
-export const ENGINE_VERSION = "rules-1";
+export const ENGINE_VERSION = "rules+model-1";
 const CONFIG_CACHE_MS = 5000;
-
-const DISPOSABLE_DOMAINS = new Set([
-  "mailinator.com",
-  "guerrillamail.com",
-  "guerrillamail.info",
-  "sharklasers.com",
-  "10minutemail.com",
-  "tempmail.com",
-  "temp-mail.org",
-  "yopmail.com",
-  "trashmail.com",
-  "getnada.com",
-  "dispostable.com",
-  "maildrop.cc",
-  "throwawaymail.com",
-  "fakeinbox.com",
-  "mintemail.com",
-]);
 
 export type RiskDeps = {
   config: Config;
@@ -106,11 +82,6 @@ export function normalizeIp(ip: string | null | undefined): string | null {
   if (!ip) return null;
   const bare = ip.replace(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/i, "$1");
   return isIP(bare) ? bare : null;
-}
-
-function domainOf(email: string | null): string | null {
-  const at = email?.lastIndexOf("@") ?? -1;
-  return email && at > 0 ? email.slice(at + 1).toLowerCase() : null;
 }
 
 async function listHits(
@@ -195,7 +166,7 @@ export async function assessPayment(
 
   // Set from inside the velocity catch: an object, so the flow analysis sees it change
   const health = { degraded: false };
-  const [found, lists, rules, history] = await Promise.all([
+  const [found, lists, rules, history, serving] = await Promise.all([
     withTimeout(velocity(deps.redis, signals, now.getTime()), config.risk.redisTimeoutMs).catch(
       (err: unknown) => {
         health.degraded = true;
@@ -211,23 +182,16 @@ export async function assessPayment(
           "customer.email": intent.customer?.email,
           status: "succeeded",
           _id: { $ne: intent._id },
-        }).limit(50)
+        }).limit(HISTORY_CAP)
       : Promise.resolve(0),
+    servingModels(models, deps.logger),
   ]);
 
-  const hourIst = new Date(now.getTime() + (5 * 60 + 30) * 60_000).getUTCHours();
-  const features: Features = {
-    amount: intent.amount,
-    currency: intent.currency,
-    has_device: deviceId !== null,
-    has_email: email !== null,
-    email_domain: domainOf(email),
-    disposable_email: email ? DISPOSABLE_DOMAINS.has(domainOf(email) ?? "") : null,
-    ip_private: ip ? !isPublicAddress(ip) : null,
-    hour_ist: hourIst,
-    "customer.successful_payments": email ? history : null,
-    ...found,
-  };
+  const features = buildFeatures(
+    { amount: intent.amount, currency: intent.currency, email, ip, deviceId, at: now.getTime() },
+    found,
+    history,
+  );
 
   const reasons: Reason[] = [];
   const blocked = lists.filter((l) => l.list === "block");
@@ -245,8 +209,26 @@ export async function assessPayment(
   if (blocked.length === 0 && vouched.length === 0) {
     reasons.push(...evaluate(features, rules.rules, rules.disabledBuiltins));
   }
-  let decision = blocked.length > 0 ? "block" : combine(reasons);
+  // The models read velocity: without it their input isn't what they were trained on, so
+  // they sit out and the fail mode below decides
   const degraded = health.degraded;
+  let model: ModelScore | null = null;
+  let shadow: ModelScore | null = null;
+  if (!degraded && (serving.active || serving.shadow)) {
+    const vector = toVector(features);
+    model = serving.active ? score(serving.active, vector) : null;
+    shadow = serving.shadow ? score(serving.shadow, vector) : null;
+  }
+  if (model && model.action !== "allow" && blocked.length === 0 && vouched.length === 0) {
+    reasons.push({
+      rule: "model",
+      name: "Risk model",
+      action: model.action,
+      source: "model",
+      values: { score: model.score, version: model.version, top: model.top },
+    });
+  }
+  let decision = blocked.length > 0 ? "block" : combine(reasons);
   if (degraded && blocked.length === 0) {
     reasons.push({
       rule: "engine-degraded",
@@ -271,6 +253,8 @@ export async function assessPayment(
     latencyMs,
     engineVersion: ENGINE_VERSION,
     rulesVersion: rules.version,
+    model,
+    shadow,
   });
   await models.PaymentIntent.updateOne(
     { _id: intent._id },
@@ -282,7 +266,13 @@ export async function assessPayment(
   });
   if (decision !== "allow") {
     deps.logger.info(
-      { paymentIntentId: intent._id, decision, rules: reasons.map((r) => r.rule), latencyMs },
+      {
+        paymentIntentId: intent._id,
+        decision,
+        rules: reasons.map((r) => r.rule),
+        modelScore: model?.score,
+        latencyMs,
+      },
       "Risk decision",
     );
   }

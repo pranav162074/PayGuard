@@ -24,9 +24,11 @@ import {
   riskConfigSchema,
   riskDecisionSchema,
   riskListEntrySchema,
+  riskModelSchema,
   type RiskConfig,
   type RiskDecision,
   type RiskListEntry,
+  type RiskModel,
   type RiskModels,
 } from "../risk/models.js";
 import {
@@ -224,6 +226,7 @@ export function registerModels(connection: Connection): Models {
     ),
     Settlement: connection.model<Settlement>("Settlement", settlementSchema, "settlements"),
     RiskConfig: connection.model<RiskConfig>("RiskConfig", riskConfigSchema, "risk_configs"),
+    RiskModel: connection.model<RiskModel>("RiskModel", riskModelSchema, "risk_models"),
     RiskListEntry: connection.model<RiskListEntry>(
       "RiskListEntry",
       riskListEntrySchema,
