@@ -8,7 +8,15 @@ import { ApiError } from "../errors.js";
 import { authenticate, requirePermission, userOf } from "../middleware/auth.js";
 import { KEY_MODES } from "../models/index.js";
 import { forgetMerchantRules } from "../risk/engine.js";
-import { DECISIONS, LIST_TYPES, type RiskDecision, type RiskListEntry } from "../risk/models.js";
+import {
+  DECISIONS,
+  LABELS,
+  LIST_TYPES,
+  type RiskDecision,
+  type RiskListEntry,
+} from "../risk/models.js";
+import type { ModelArtifact } from "../risk/model/trainer.js";
+import { performance } from "../risk/performance.js";
 import {
   BUILTIN_RULES,
   combine,
@@ -100,8 +108,48 @@ function decisionJson(d: RiskDecision) {
     latency_ms: d.latencyMs,
     engine_version: d.engineVersion,
     rules_version: d.rulesVersion,
+    model: d.model ?? null,
+    shadow_model: d.shadow ?? null,
+    label: d.label
+      ? { value: d.label.value, source: d.label.source, note: d.label.note, at: d.label.at }
+      : null,
     mode: d.mode,
     created_at: d.createdAt,
+  };
+}
+
+const labelBody = z.strictObject({
+  label: z.enum(LABELS),
+  note: z.string().trim().max(500).optional(),
+});
+
+const performanceQuery = z.object({
+  days: z.coerce.number().int().min(1).max(365).default(30),
+  mode: z.enum(KEY_MODES).optional(),
+});
+
+function modelJson(row: { _id: string; status: string; promotedAt: Date | null; createdAt: Date }) {
+  const a = (row as unknown as { artifact: ModelArtifact }).artifact;
+  return {
+    version: row._id,
+    object: "risk_model",
+    status: row.status,
+    algorithm: a.algorithm,
+    thresholds: a.thresholds,
+    // Measured on held-out later traffic when it was trained
+    evaluation: {
+      roc_auc: a.evaluation.rocAuc,
+      average_precision: a.evaluation.averagePrecision,
+      catch_rate: a.evaluation.model.catchRate,
+      false_positive_rate: a.evaluation.model.falsePositiveRate,
+      rules_catch_rate: a.evaluation.rules.catchRate,
+      rules_false_positive_rate: a.evaluation.rules.falsePositiveRate,
+    },
+    importance: a.importance,
+    trained_at: a.training.trainedAt,
+    training_rows: a.training.rows,
+    promoted_at: row.promotedAt,
+    created_at: row.createdAt,
   };
 }
 
@@ -254,6 +302,58 @@ export function riskRouter(deps: RouteDeps): Router {
     }).lean<RiskDecision>();
     if (!row) throw new ApiError(404, "not_found", "Risk decision not found");
     res.json(decisionJson(row));
+  });
+
+  // What really happened: training data, and what catch rates are measured against
+  router.post(
+    "/v1/risk/decisions/:id/label",
+    requirePermission("risk:review"),
+    async (req, res) => {
+      const user = userOf(req);
+      const body = parse(labelBody, req.body);
+      const row = await models.RiskDecision.findOneAndUpdate(
+        { _id: req.params.id, merchantId: new Types.ObjectId(user.merchantId) },
+        {
+          $set: {
+            label: {
+              value: body.label,
+              source: "merchant",
+              note: body.note ?? null,
+              by: new Types.ObjectId(user.userId),
+              at: new Date(),
+            },
+          },
+        },
+        { new: true },
+      ).lean<RiskDecision>();
+      if (!row) throw new ApiError(404, "not_found", "Risk decision not found");
+      res.json(decisionJson(row));
+    },
+  );
+
+  router.get("/v1/risk/performance", requirePermission("risk:review"), async (req, res) => {
+    const { merchantId } = userOf(req);
+    const query = parse(performanceQuery, req.query);
+    const to = new Date();
+    const from = new Date(to.getTime() - query.days * 24 * 60 * 60 * 1000);
+    res.json({
+      object: "risk_performance",
+      ...(await performance(models, {
+        merchantId: new Types.ObjectId(merchantId),
+        mode: query.mode,
+        from,
+        to,
+      })),
+    });
+  });
+
+  // Which models score this merchant's payments. Read-only: models are trained and promoted
+  // by the operator (npm run model), not per merchant
+  router.get("/v1/risk/models", requirePermission("risk:review"), async (_req, res) => {
+    const rows = await models.RiskModel.find({ status: { $in: ["active", "shadow"] } })
+      .sort({ status: 1 })
+      .lean<{ _id: string; status: string; promotedAt: Date | null; createdAt: Date }[]>();
+    res.json({ object: "list", data: rows.map(modelJson) });
   });
 
   return router;

@@ -45,9 +45,27 @@ const reasonSchema = new Schema(
     rule: { type: String, required: true },
     name: { type: String, required: true },
     action: { type: String, enum: DECISIONS, required: true },
-    source: { type: String, enum: ["builtin", "merchant", "list", "engine"], required: true },
+    source: {
+      type: String,
+      enum: ["builtin", "merchant", "list", "engine", "model"],
+      required: true,
+    },
     // The feature values that made it match
     values: { type: Schema.Types.Mixed, default: {} },
+  },
+  { _id: false },
+);
+
+export const LABELS = ["fraud", "legit"] as const;
+export const LABEL_SOURCES = ["merchant", "review", "chargeback"] as const;
+
+const modelScoreSchema = new Schema(
+  {
+    version: { type: String, required: true },
+    score: { type: Number, required: true },
+    action: { type: String, enum: DECISIONS, required: true },
+    // The features that pushed the score up most: { feature, logOdds }
+    top: { type: [Schema.Types.Mixed], default: [] },
   },
   { _id: false },
 );
@@ -75,18 +93,73 @@ export const riskDecisionSchema = new Schema(
     latencyMs: { type: Number, required: true },
     engineVersion: { type: String, required: true },
     rulesVersion: { type: Number, required: true },
+    // The active model's score, and what it said on its own (part of the decision)
+    model: { type: modelScoreSchema, default: null },
+    // The shadow model's: recorded, never acted on, so it can be compared before promotion
+    shadow: { type: modelScoreSchema, default: null },
+    // What really happened, once known: from a merchant, a reviewer or a chargeback.
+    // Catch rates are computed from these, and labelled decisions are training data
+    label: {
+      type: new Schema(
+        {
+          value: { type: String, enum: LABELS, required: true },
+          source: { type: String, enum: LABEL_SOURCES, required: true },
+          note: { type: String, default: null },
+          by: { type: Schema.Types.ObjectId, ref: "User", default: null },
+          at: { type: Date, required: true },
+        },
+        { _id: false },
+      ),
+      default: null,
+    },
   },
   { timestamps: { createdAt: true, updatedAt: false } },
 );
 riskDecisionSchema.index({ merchantId: 1, mode: 1, createdAt: -1, _id: -1 });
 riskDecisionSchema.index({ merchantId: 1, decision: 1, createdAt: -1 });
 riskDecisionSchema.index({ paymentIntentId: 1, createdAt: -1 });
+// Catch-rate reports and training read labelled decisions only
+riskDecisionSchema.index(
+  { merchantId: 1, "label.value": 1, createdAt: -1 },
+  { partialFilterExpression: { label: { $type: "object" } } },
+);
+
+export const MODEL_STATUSES = ["candidate", "shadow", "active", "retired"] as const;
+export type ModelStatus = (typeof MODEL_STATUSES)[number];
+
+/**
+ * Trained risk models, versioned. One can be active (its score is part of every decision)
+ * and one shadow (scored on every payment, recorded, never acted on). A new model goes
+ * candidate → shadow → active, the old active becomes retired, and any retired version can
+ * be made active again: a rollback is a promotion.
+ */
+export const riskModelSchema = new Schema(
+  {
+    _id: { type: String, required: true },
+    status: { type: String, enum: MODEL_STATUSES, required: true },
+    featureSet: { type: String, required: true },
+    // The whole artifact (trees, thresholds, evaluation): risk/model/trainer.ts ModelArtifact
+    artifact: { type: Schema.Types.Mixed, required: true },
+    note: { type: String, default: null },
+    promotedAt: { type: Date, default: null },
+    retiredAt: { type: Date, default: null },
+  },
+  { timestamps: true },
+);
+// At most one active and one shadow, enforced by the database, not by hoping
+riskModelSchema.index(
+  { status: 1 },
+  { unique: true, partialFilterExpression: { status: { $in: ["active", "shadow"] } } },
+);
 
 export type RiskConfig = InferSchemaType<typeof riskConfigSchema>;
 export type RiskListEntry = InferSchemaType<typeof riskListEntrySchema> & { _id: string };
 export type RiskDecision = InferSchemaType<typeof riskDecisionSchema> & { _id: string };
 
+export type RiskModel = InferSchemaType<typeof riskModelSchema>;
+
 export type RiskModels = {
+  RiskModel: Model<RiskModel>;
   RiskConfig: Model<RiskConfig>;
   RiskListEntry: Model<RiskListEntry>;
   RiskDecision: Model<RiskDecision>;

@@ -13,10 +13,10 @@ import { createHash } from "node:crypto";
 
 import type { Redis } from "ioredis";
 
-const MINUTE = 60_000;
-const HOUR = 60 * MINUTE;
-const DAY = 24 * HOUR;
-const SEEN_TTL_SECONDS = 90 * 24 * 60 * 60;
+export const MINUTE = 60_000;
+export const HOUR = 60 * MINUTE;
+export const DAY = 24 * HOUR;
+export const SEEN_TTL_SECONDS = 90 * 24 * 60 * 60;
 
 // KEYS[1] = zset; ARGV = now, member, keepMs, window1Ms, window2Ms → { count1, count2 }
 const HIT = `
@@ -147,7 +147,7 @@ export const NO_VELOCITY: Velocity = {
 };
 
 /** Fewer payments than this and the merchant's amounts say nothing yet */
-const MIN_AMOUNT_SAMPLES = 20;
+export const MIN_AMOUNT_SAMPLES = 20;
 
 export async function velocity(redis: Redis, s: Signals, now: number): Promise<Velocity> {
   const r = withRiskCommands(redis);

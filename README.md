@@ -279,7 +279,7 @@ Every payment attempt is decided **allow**, **review** or **block** when the cus
 
 A rule is validated when saved, against the feature list with its types: an unknown field, or comparing an email to a number, is a `422` then, not silently ignored at payment time. Combining: any block → **block**; else any review → **review**, unless an allow rule also matched (a merchant can vouch for a customer past a review, never past a block). Nine built-in rules (card testing from one IP, retrying after blocks, one device paying as many customers, unusual amounts, large first payments, throwaway emails, ...) can each be turned off. Saving is versioned with optimistic concurrency: two people editing at once get a `409`, not a silent overwrite. `POST /v1/risk/rules/test` is a dry run: what would these rules decide for these features?
 
-**Every decision is saved** with each matched rule, the values that matched it, **every feature**, the context (IP, device, user agent), the latency and the rules version: the answer to "why was I blocked?", and the training data for the model in #11. The payment intent carries `risk: { decision, decision_id }`.
+**Every decision is saved** with each matched rule, the values that matched it, **every feature**, the context (IP, device, user agent), the latency and the rules version: the answer to "why was I blocked?", and the training data for the risk model (below). The payment intent carries `risk: { decision, decision_id }`.
 
 **Under 50 ms.** A test makes 100 decisions against real Redis and MongoDB and requires p95 under 50 ms, including saving the decision; locally it's a few milliseconds. If Redis is down or slower than `RISK_REDIS_TIMEOUT_MS` (40), velocity is unknown: the engine decides without it, says so (`degraded`), and the decision is at least `RISK_FAIL_MODE` (`review`). Payments keep flowing; a person checks what couldn't be.
 
@@ -289,6 +289,56 @@ A rule is validated when saved, against the feature list with its types: an unkn
 | `PUT /v1/risk/rules`                                                                        | `risk:manage` (owner, developer) |
 | `GET /v1/risk/lists`; `POST`, `DELETE /v1/risk/lists/{id}`                                  | `risk:review`; `risk:manage`     |
 | `GET /v1/risk/decisions?decision=review`, `GET /v1/risk/decisions/{id}`                     | `risk:review`                    |
+
+## Fraud: the risk model
+
+On top of the rules, a **gradient-boosted tree model** scores every attempt ([`risk/model/`](apps/api/src/risk/model/gbdt.ts)), written in plain TypeScript: no Python, no native code. Its score is part of the decision like a rule's: above the review threshold it sends the payment to review, above the block threshold it blocks.
+
+**Why trees.** Fraud is about combinations. A new device is nothing, a large amount is nothing, a new device paying a large amount at 3 a.m. on an existing customer's account is something. Rules can only say what someone thought to write down. The implementation is the XGBoost/LightGBM algorithm at this scale: second-order gradient boosting on log loss, histogram splits over 64 quantile bins, missing values in their own bin with a learned direction, L2-regularised leaves, row subsampling, and early stopping on a validation set.
+
+**Features shared by training and serving.** Training and serving use the same code from attempt to features ([`features.ts`](apps/api/src/risk/features.ts)) and from features to model columns ([`vector.ts`](apps/api/src/risk/model/vector.ts)). Training replays simulated payments through an in-memory copy of the Redis velocity counters. A test replays 400 attempts through both the in-memory copy and real Redis and requires **identical** features at every step, down to Redis's Lua storing numbers with 14 significant digits. The column list has a fingerprint: a model trained on other columns is refused at promotion and at load, instead of silently scoring the wrong ones.
+
+**Training data.** Public fraud datasets don't have features a checkout can compute; the best known is 28 anonymised PCA components. So [`synthetic.ts`](apps/api/src/risk/model/synthetic.ts) simulates the raw traffic (who, from where, when, how much), deliberately hard in the ways real traffic is:
+
+- **Good customers who look risky.** Mobile carriers put thousands of people behind one IP (CGNAT). People retry after a failed OTP, buy a big gift as their first purchase, change phones.
+- **Fraud that looks good.** Card testing, account takeovers using a real customer's email, device farms, stolen cards buying one plausible item, and friendly fraud. Friendly fraud is indistinguishable at payment time on purpose: it's the ceiling on what any model can catch.
+
+Real decisions that merchants label join the data, because their saved features are exactly what was served.
+
+**Honest evaluation.** Data is split **by time** (first 70% train, next 15% tune, last 15% test), never at random, which would leak one card-testing burst into both train and test. The test numbers, from `npm run model -- train --dry-run`:
+
+| On later, unseen traffic                     | Catch rate | False positives | Precision |
+| -------------------------------------------- | ---------- | --------------- | --------- |
+| Built-in rules                               | 58.5%      | 0.5%            | 87.9%     |
+| **Model, at the rules' false-positive rate** | **84.2%**  | **0.5%**        | **91.3%** |
+| Model, review threshold                      | 87.5%      | 1.7%            | 76.2%     |
+| Model, block threshold                       | 75.2%      | 0.1%            | 98.3%     |
+
+ROC AUC 0.991 and average precision 0.937, from 159 trees trained in about 3 seconds. Thresholds are set by cost, not at 0.5:
+
+- **Review:** as much as fits in 2% of good customers.
+- **Block:** only where at least 97% of what it flags is fraud. If no threshold gets there, the model never blocks.
+
+These are numbers on simulated data: they show the model learns what rules can't express. Real catch rates are measured on labelled payments (below).
+
+**Explained, and fast.** When the model objects, the decision records **which features pushed the score up** and by how much (per-tree path attribution, which sums exactly to the score), so a reviewer sees "new device for this email +2.1, amount 5× usual +1.4", not just "0.83". Scoring is a few hundred comparisons: the p95 decision time is still under 50 ms with one model active and another in shadow (tested).
+
+**Versions, shadow mode, rollback.** Models live in MongoDB, versioned, as candidate → **shadow** → **active** → retired:
+
+- **Shadow** scores every payment and records it, but never acts. That's how a new model proves itself on real traffic before it can block anyone.
+- **One at a time:** a unique index allows only one active and one shadow, so two promotions at once can't leave two active models.
+- **Rollback:** promoting a retired version.
+- **Degraded mode:** when Redis is down the model sits out, because its inputs wouldn't be what it was trained on.
+
+```bash
+npm run model -w apps/api -- train            # simulate, train, report; registered as shadow
+npm run model -w apps/api -- train --with-decisions   # plus labelled real decisions
+npm run model -w apps/api -- report           # catch rates on labelled payments: rules vs active vs shadow
+npm run model -w apps/api -- promote <version>
+npm run model -w apps/api -- list
+```
+
+**Catch-rate tracking.** `POST /v1/risk/decisions/{id}/label` records what really happened (`fraud` or `legit`). `GET /v1/risk/performance?days=30` reports catch rate, false-positive rate and precision on labelled payments for the final decision, the rules alone, the active model and the shadow model, side by side on the same payments. It's one aggregation pipeline over an index that only holds labelled decisions. `GET /v1/risk/models` shows which versions score the merchant's payments and how they were evaluated.
 
 ## Reconciliation and settlements
 

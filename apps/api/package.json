@@ -9,7 +9,8 @@
     "start": "node dist/server.js",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
-    "reconcile": "tsx src/scripts/reconcile.ts"
+    "reconcile": "tsx src/scripts/reconcile.ts",
+    "model": "tsx src/scripts/model.ts"
   },
   "devDependencies": {
     "@types/cookie-parser": "^1.4.10",
