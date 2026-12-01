@@ -26,6 +26,7 @@ import type { Logger } from "../logger.js";
 import type { Models } from "../models/index.js";
 import type { PaymentIntent } from "../payments/models.js";
 import { buildFeatures, domainOf, HISTORY_CAP } from "./features.js";
+import { openReview } from "./reviews.js";
 import type { Decision, RiskListEntry } from "./models.js";
 import { combine, evaluate, rulesSchema, stricter, type Reason, type Rule } from "./rules.js";
 import { NO_VELOCITY, recordOutcome, velocity, type Signals } from "./velocity.js";
@@ -260,6 +261,10 @@ export async function assessPayment(
     { _id: intent._id },
     { $set: { risk: { decision, decisionId: saved._id, assessedAt: now } } },
   );
+  // A person looks at every review: it joins the queue now, before the payment can complete
+  if (decision === "review") {
+    await openReview(models, saved.toObject(), intent, now);
+  }
   // Not on the customer's critical path
   void recordOutcome(deps.redis, signals, decision, now.getTime()).catch((err: unknown) => {
     deps.logger.warn({ err }, "Couldn't record the risk outcome");

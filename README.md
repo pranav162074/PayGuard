@@ -25,6 +25,7 @@ npm install
 
 cp apps/api/.env.example apps/api/.env     # Windows: copy apps\api\.env.example apps\api\.env
 npm run dev
+npm run dev:dashboard     # the dashboard (review queue) on http://localhost:5173
 ```
 
 - `GET /health/live`: the process is running.
@@ -251,7 +252,7 @@ These are dashboard endpoints (a logged-in user): API keys can take payments but
 
 ## Fraud: the risk engine
 
-Every payment attempt is decided **allow**, **review** or **block** when the customer opens checkout, before a Razorpay order exists, so a blocked attempt never reaches the gateway ([`risk/`](apps/api/src/risk/engine.ts)). A block answers `402 payment_blocked` with no reasons: telling a fraudster which rule caught them helps them. Review lets the payment through and marks it for a person to check (the review queue comes in #12). Simulated payments (`test_actions`) are decided the same way, with `customer_context` to play the customer.
+Every payment attempt is decided **allow**, **review** or **block** when the customer opens checkout, before a Razorpay order exists, so a blocked attempt never reaches the gateway ([`risk/`](apps/api/src/risk/engine.ts)). A block answers `402 payment_blocked` with no reasons: telling a fraudster which rule caught them helps them. Review lets the payment through and puts it in the review queue for a person to check (below). Simulated payments (`test_actions`) are decided the same way, with `customer_context` to play the customer.
 
 **What it looks at**, fetched in parallel:
 
@@ -339,6 +340,44 @@ npm run model -w apps/api -- list
 ```
 
 **Catch-rate tracking.** `POST /v1/risk/decisions/{id}/label` records what really happened (`fraud` or `legit`). `GET /v1/risk/performance?days=30` reports catch rate, false-positive rate and precision on labelled payments for the final decision, the rules alone, the active model and the shadow model, side by side on the same payments. It's one aggregation pipeline over an index that only holds labelled decisions. `GET /v1/risk/models` shows which versions score the merchant's payments and how they were evaluated.
+
+## Fraud: the review queue
+
+Every **review** decision opens a case. Analysts work the cases in the dashboard ([`apps/dashboard`](apps/dashboard/src/CaseView.tsx), React + Vite, `npm run dev:dashboard`): highest priority (the model's score) first.
+
+Each case shows what an analyst needs to decide:
+
+- why it was flagged, with each rule's values
+- the model's score and the features that pushed it up ("new device for this email +2.10")
+- the key signals in plain words
+- the customer's other payments and earlier verdicts
+- the case history
+
+**No two analysts on one case** ([`risk/reviews.ts`](apps/api/src/risk/reviews.ts)):
+
+- **Atomic claims.** Claiming is one conditional update ("open, and unclaimed or the lease ran out"), so of two analysts clicking at the same moment exactly one gets it, with no locks. A test fires simultaneous claims from two analysts and checks they never share a case.
+- **10-minute leases.** A claim is a lease. The page renews it while the case is open, and an analyst who closes the tab loses the case when it runs out. The next claim takes it over, and the history says so.
+- **Stale screens can't decide.** A verdict is accepted only from whoever holds a live claim, so a screen left open after the lease went to someone else gets a `409`, not a second verdict.
+- **One case each.** Several "next case" clicks at once can't leave one person holding several cases: the extras go back to the queue.
+
+**Verdicts are training labels.** Approve (legitimate) or reject (fraud) is saved together with the decision's label (source `review`) in one transaction. Every reviewed case becomes training data for the model (`npm run model -- train --with-decisions`) and counts in the catch-rate report.
+
+**Then the money.** Rejecting a payment that hasn't completed **cancels** it, so it can't. Rejecting one that has can also **refund** it (reason `fraudulent`), but only for someone allowed to move money (`payments:write`). An analyst can reject but not refund. The verdict is saved first. If the cancel or refund then fails, the case records why, and the money is never left looking settled when it isn't.
+
+**Sign-in.** The dashboard keeps the access token in memory only. The refresh token stays in its httpOnly cookie, and the dev server proxies `/v1` so the cookie is first-party. On a `401` the client refreshes once and retries, so a 15-minute token expiring mid-case goes unnoticed. Requests failing together share **one** refresh: the API rotates refresh tokens, and presenting a rotated-away one revokes the whole session as a suspected theft.
+
+| Endpoint (dashboard login, `risk:review`)      |                                                                                  |
+| ---------------------------------------------- | -------------------------------------------------------------------------------- |
+| `GET /v1/risk/reviews?status=open`             | The queue, highest priority first, with who holds each case                      |
+| `GET /v1/risk/reviews/{id}`                    | The case, its decision, the payment, the customer's history                      |
+| `POST /v1/risk/reviews/next`                   | Claim the next case (or the one you already hold); `204` when the queue is empty |
+| `POST /v1/risk/reviews/{id}/claim`, `/release` | Claim or renew; hand back                                                        |
+| `POST /v1/risk/reviews/{id}/resolve`           | `{"outcome": "approved" \| "rejected", "note", "refund"}`                        |
+
+**Tests.**
+
+- 9 API tests against real MongoDB: priorities, simultaneous claims, lease takeover, stale verdicts, labels feeding the catch rates, cancel and refund, who may refund, merchant scoping.
+- 10 dashboard tests (Testing Library) against a fake API: sign-in and resuming after a reload, the shared token refresh, working a case end to end, refund only for owners, a case held by someone else, handing back.
 
 ## Reconciliation and settlements
 

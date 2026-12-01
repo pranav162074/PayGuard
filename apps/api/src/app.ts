@@ -25,6 +25,7 @@ import { meRouter } from "./routes/me.js";
 import { paymentsRouter } from "./routes/payments.js";
 import { teamRouter } from "./routes/team.js";
 import { reconciliationRouter } from "./routes/reconciliation.js";
+import { reviewsRouter } from "./routes/reviews.js";
 import { riskRouter } from "./routes/risk.js";
 import { webhookEndpointsRouter } from "./routes/webhookEndpoints.js";
 import { webhooksRouter } from "./routes/webhooks.js";
@@ -133,6 +134,8 @@ export function createApp({
   app.use(checkoutRouter(deps));
   app.use(webhookEndpointsRouter(deps));
   app.use(reconciliationRouter(deps));
+  // Before riskRouter: /v1/risk/reviews is its own router
+  app.use(reviewsRouter(deps));
   app.use(riskRouter(deps));
 
   app.use(notFound);

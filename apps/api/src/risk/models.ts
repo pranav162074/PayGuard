@@ -156,10 +156,95 @@ export type RiskConfig = InferSchemaType<typeof riskConfigSchema>;
 export type RiskListEntry = InferSchemaType<typeof riskListEntrySchema> & { _id: string };
 export type RiskDecision = InferSchemaType<typeof riskDecisionSchema> & { _id: string };
 
+export const REVIEW_STATUSES = ["open", "resolved"] as const;
+export const REVIEW_OUTCOMES = ["approved", "rejected"] as const;
+export const REVIEW_ACTIONS = ["none", "canceled", "refunded", "failed"] as const;
+
+const reviewerSchema = new Schema(
+  {
+    userId: { type: Schema.Types.ObjectId, ref: "User", required: true },
+    name: { type: String, required: true },
+  },
+  { _id: false },
+);
+
+/**
+ * A payment the engine sent to review: one case per review decision, worked by one analyst
+ * at a time. Claiming takes a lease (claim.expiresAt); an analyst who walks away loses the
+ * case when it runs out, and the next claim takes it over. Every change is in history.
+ */
+export const riskReviewSchema = new Schema(
+  {
+    _id: { type: String, required: true },
+    merchantId: { type: Schema.Types.ObjectId, ref: "Merchant", required: true },
+    mode: { type: String, enum: KEY_MODES, required: true },
+    decisionId: { type: String, required: true },
+    paymentIntentId: { type: String, required: true },
+    status: { type: String, enum: REVIEW_STATUSES, required: true, default: "open" },
+    // Worked highest first: the model's score, or 0.5 when only rules flagged it
+    priority: { type: Number, required: true },
+    amount: { type: Number, required: true },
+    currency: { type: String, required: true },
+    email: { type: String, default: null },
+    // Why it's here, for the list: the names of the rules (and the model) that flagged it
+    flaggedBy: { type: [String], default: [] },
+    claim: {
+      type: new Schema(
+        {
+          userId: { type: Schema.Types.ObjectId, ref: "User", required: true },
+          name: { type: String, required: true },
+          at: { type: Date, required: true },
+          expiresAt: { type: Date, required: true },
+        },
+        { _id: false },
+      ),
+      default: null,
+    },
+    resolution: {
+      type: new Schema(
+        {
+          outcome: { type: String, enum: REVIEW_OUTCOMES, required: true },
+          note: { type: String, default: null },
+          by: { type: reviewerSchema, required: true },
+          at: { type: Date, required: true },
+          // What happened to the money: a rejected unpaid payment is canceled, a paid one
+          // refunded (if asked, by someone allowed to). "failed" keeps the error
+          action: { type: String, enum: REVIEW_ACTIONS, required: true, default: "none" },
+          refundId: { type: String, default: null },
+          error: { type: String, default: null },
+        },
+        { _id: false },
+      ),
+      default: null,
+    },
+    history: {
+      type: [
+        new Schema(
+          {
+            type: { type: String, required: true },
+            by: { type: reviewerSchema, default: null },
+            note: { type: String, default: null },
+            at: { type: Date, required: true },
+          },
+          { _id: false },
+        ),
+      ],
+      default: [],
+    },
+  },
+  { timestamps: true },
+);
+riskReviewSchema.index({ decisionId: 1 }, { unique: true });
+// The queue: open cases, highest priority first, then oldest
+riskReviewSchema.index({ merchantId: 1, mode: 1, status: 1, priority: -1, createdAt: 1 });
+riskReviewSchema.index({ merchantId: 1, email: 1, createdAt: -1 });
+
 export type RiskModel = InferSchemaType<typeof riskModelSchema>;
+export type RiskReview = InferSchemaType<typeof riskReviewSchema> & { _id: string };
 
 export type RiskModels = {
   RiskModel: Model<RiskModel>;
+  RiskReview: Model<RiskReview>;
   RiskConfig: Model<RiskConfig>;
   RiskListEntry: Model<RiskListEntry>;
   RiskDecision: Model<RiskDecision>;

@@ -25,11 +25,13 @@ import {
   riskDecisionSchema,
   riskListEntrySchema,
   riskModelSchema,
+  riskReviewSchema,
   type RiskConfig,
   type RiskDecision,
   type RiskListEntry,
   type RiskModel,
   type RiskModels,
+  type RiskReview,
 } from "../risk/models.js";
 import {
   reconciliationRunSchema,
@@ -227,6 +229,7 @@ export function registerModels(connection: Connection): Models {
     Settlement: connection.model<Settlement>("Settlement", settlementSchema, "settlements"),
     RiskConfig: connection.model<RiskConfig>("RiskConfig", riskConfigSchema, "risk_configs"),
     RiskModel: connection.model<RiskModel>("RiskModel", riskModelSchema, "risk_models"),
+    RiskReview: connection.model<RiskReview>("RiskReview", riskReviewSchema, "risk_reviews"),
     RiskListEntry: connection.model<RiskListEntry>(
       "RiskListEntry",
       riskListEntrySchema,
