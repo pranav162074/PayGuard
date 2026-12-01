@@ -95,7 +95,7 @@ function normalize(type: (typeof LIST_TYPES)[number], raw: string): string {
   }
 }
 
-function decisionJson(d: RiskDecision) {
+export function decisionJson(d: RiskDecision) {
   return {
     id: d._id,
     object: "risk_decision",
@@ -324,7 +324,7 @@ export function riskRouter(deps: RouteDeps): Router {
             },
           },
         },
-        { new: true },
+        { returnDocument: "after" },
       ).lean<RiskDecision>();
       if (!row) throw new ApiError(404, "not_found", "Risk decision not found");
       res.json(decisionJson(row));
