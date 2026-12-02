@@ -10,7 +10,8 @@
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "reconcile": "tsx src/scripts/reconcile.ts",
-    "model": "tsx src/scripts/model.ts"
+    "model": "tsx src/scripts/model.ts",
+    "eval:ai": "tsx src/scripts/aiEval.ts"
   },
   "devDependencies": {
     "@types/cookie-parser": "^1.4.10",

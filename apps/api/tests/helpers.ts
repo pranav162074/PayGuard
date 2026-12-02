@@ -7,6 +7,12 @@ import type { Connection } from "mongoose";
 import { createApp, ensureIndexes, type App } from "../src/app.js";
 import { loadConfig, type Config } from "../src/config.js";
 import { connectMongo } from "../src/db.js";
+import {
+  AiUnavailable,
+  type AiClient,
+  type JsonRequest,
+  type JsonResponse,
+} from "../src/ai/client.js";
 import { createLogger, type Logger } from "../src/logger.js";
 import { createRedis } from "../src/redis.js";
 import type { Lookup } from "../src/webhooks/ssrf.js";
@@ -69,6 +75,34 @@ async function resetDatabase(mongo: Connection): Promise<void> {
   await Promise.all(collections.map((collection) => collection.deleteMany({})));
 }
 
+/**
+ * A language model for tests: answers come from a function of the request, every request is
+ * recorded (so tests can check what would have been sent), and nothing leaves the machine.
+ */
+export class FakeAi implements AiClient {
+  readonly enabled = true;
+  readonly model = "fake-model";
+  readonly requests: JsonRequest<unknown>[] = [];
+
+  constructor(private readonly answer: (request: JsonRequest<unknown>) => unknown) {}
+
+  json<T>(request: JsonRequest<T>): Promise<JsonResponse<T>> {
+    this.requests.push(request);
+    const checked = request.validate.safeParse(this.answer(request));
+    // As the real client does: an answer of the wrong shape is the model failing
+    if (!checked.success) {
+      return Promise.reject(
+        new AiUnavailable("The model's answer didn't match the expected shape"),
+      );
+    }
+    return Promise.resolve({
+      value: checked.data,
+      model: this.model,
+      usage: { inputTokens: 1000, outputTokens: 200, costUsd: 0.003 },
+    });
+  }
+}
+
 export async function startTestApp(
   options: {
     config?: Partial<Config>;
@@ -76,6 +110,7 @@ export async function startTestApp(
     now?: () => number;
     razorpayFetch?: typeof fetch;
     webhookLookup?: Lookup;
+    ai?: AiClient;
   } = {},
 ): Promise<TestApp> {
   const config = testConfig(options.config);
@@ -93,6 +128,7 @@ export async function startTestApp(
     now: options.now,
     razorpayFetch: options.razorpayFetch,
     webhookLookup: options.webhookLookup,
+    ai: options.ai,
   });
   await ensureIndexes(app.locals.models);
   return {

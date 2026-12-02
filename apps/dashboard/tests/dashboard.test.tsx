@@ -99,7 +99,9 @@ function detail(r: Review, paymentStatus = "succeeded"): ReviewDetail {
  * A stand-in for the API: sign-in, refresh, and the review endpoints, with one other
  * analyst ("Ravi") who may hold cases. Records every request.
  */
-function fakeServer(options: { role?: Role; signedIn?: boolean; heldByRavi?: string[] } = {}) {
+function fakeServer(
+  options: { role?: Role; signedIn?: boolean; heldByRavi?: string[]; aiOff?: boolean } = {},
+) {
   const reviews = new Map<string, Review>([
     ["rv_1", review("rv_1", { priority: 0.87 })],
     ["rv_2", review("rv_2", { priority: 0.5, amount: 90_000, email: "asha@example.com" })],
@@ -152,6 +154,72 @@ function fakeServer(options: { role?: Role; signedIn?: boolean; heldByRavi?: str
       return error(401, "unauthorized", "Expired");
     if (url.pathname === "/v1/me") return json(200, me);
 
+    if (url.pathname === "/v1/payment_intents/search") {
+      if (options.aiOff)
+        return error(503, "ai_unavailable", "The AI analyst is turned off (AI_PROVIDER=none)");
+      return json(200, {
+        object: "list",
+        filters: { statuses: ["failed"], min_amount_rupees: 5000, unsupported: "city" },
+        data: [
+          {
+            id: "pi_f1",
+            status: "failed",
+            amount: 900_000,
+            currency: "INR",
+            customer: { email: "a@gmail.com" },
+            risk: { decision: "review" },
+            created_at: minutes(-60),
+          },
+        ],
+      });
+    }
+    if (url.pathname.endsWith("/analysis")) {
+      if (options.aiOff)
+        return error(503, "ai_unavailable", "The AI analyst is turned off (AI_PROVIDER=none)");
+      return json(200, {
+        object: "risk_analysis",
+        headline: "A throwaway email on a first payment",
+        points: [{ text: "The email is on a throwaway domain", facts: ["F3"] }],
+        points_removed: 1,
+        recommendation: "reject",
+        confidence: "medium",
+        facts: [
+          { id: "F1", text: "The payment is ₹2,500 (INR), status succeeded" },
+          { id: "F2", text: "Customer email: k***@mailinator.com" },
+          { id: "F3", text: "The email is on a throwaway domain" },
+        ],
+        model: "fake-model",
+        usage: { input_tokens: 900, output_tokens: 120, cost_usd: 0.0022 },
+        generated_at: new Date().toISOString(),
+      });
+    }
+    if (url.pathname.endsWith("/similar")) {
+      return json(200, {
+        object: "list",
+        data: [
+          {
+            decision: "rd_a",
+            payment_intent: "pi_a",
+            label: "fraud",
+            label_source: "review",
+            amount: 240_000,
+            engine_decision: "review",
+            distance: 0.4,
+            created_at: minutes(-900),
+          },
+          {
+            decision: "rd_b",
+            payment_intent: "pi_b",
+            label: "legit",
+            label_source: "merchant",
+            amount: 30_000,
+            engine_decision: "allow",
+            distance: 1.2,
+            created_at: minutes(-2000),
+          },
+        ],
+      });
+    }
     const list = [...reviews.values()];
     if (url.pathname === "/v1/risk/reviews") {
       const status = url.searchParams.get("status");
@@ -364,6 +432,62 @@ describe("working a case", () => {
       expect(window.location.hash).toBe("#/");
     });
     expect(server.reviews.get("rv_1")?.claim).toBeNull();
+  });
+});
+
+describe("the AI analyst", () => {
+  it("shows similar past cases at once, and a grounded summary on request", async () => {
+    const server = fakeServer({ signedIn: true });
+    const user = userEvent.setup();
+    render(<App fetcher={server.fetcher} />);
+    await user.click(await screen.findByRole("button", { name: "Start next case" }));
+
+    const similar = await screen.findByRole("region", { name: "Similar past cases" });
+    expect(
+      within(similar).getByText("1 of the 2 most similar turned out to be fraud."),
+    ).toBeTruthy();
+    // Generating costs a model call: only when asked
+    expect(server.calls.some((c) => c.path.endsWith("/analysis"))).toBe(false);
+
+    const panel = screen.getByRole("region", { name: "AI summary" });
+    await user.click(within(panel).getByRole("button", { name: "Summarise this case" }));
+    expect(await within(panel).findByText("A throwaway email on a first payment")).toBeTruthy();
+    const chip = within(panel).getByText("F3", { selector: "abbr" });
+    expect(chip.getAttribute("title")).toBe("The email is on a throwaway domain");
+    expect(within(panel).getByText("Leans fraud")).toBeTruthy();
+    expect(within(panel).getByText(/1 point removed: not backed by the facts/)).toBeTruthy();
+    expect(within(panel).getByText(/the decision is yours/)).toBeTruthy();
+  });
+
+  it("says plainly when the AI is off, and the rest of the case still works", async () => {
+    const server = fakeServer({ signedIn: true, aiOff: true });
+    const user = userEvent.setup();
+    render(<App fetcher={server.fetcher} />);
+    await user.click(await screen.findByRole("button", { name: "Start next case" }));
+    const panel = await screen.findByRole("region", { name: "AI summary" });
+    await user.click(within(panel).getByRole("button", { name: "Summarise this case" }));
+    expect((await within(panel).findByRole("alert")).textContent).toContain("AI_PROVIDER=none");
+    expect(screen.getByRole("button", { name: "Approve: legitimate" })).toBeTruthy();
+  });
+
+  it("searches in plain English and shows how the question was understood", async () => {
+    const server = fakeServer({ signedIn: true });
+    const user = userEvent.setup();
+    render(<App fetcher={server.fetcher} />);
+    await user.click(await screen.findByRole("link", { name: "Search payments" }));
+    await user.type(
+      await screen.findByLabelText("Question"),
+      "failed payments over 5000 rupees in Pune",
+    );
+    await user.click(screen.getByRole("button", { name: "Search" }));
+    const understood = await screen.findByLabelText("Understood as");
+    expect(within(understood).getByText("Status: failed")).toBeTruthy();
+    expect(within(understood).getByText("At least ₹: 5000")).toBeTruthy();
+    expect(within(understood).getByText("Couldn't filter on: city")).toBeTruthy();
+    expect(screen.getAllByTestId("payment-row")).toHaveLength(1);
+    expect(server.calls.find((c) => c.path === "/v1/payment_intents/search")?.body).toEqual({
+      query: "failed payments over 5000 rupees in Pune",
+    });
   });
 });
 

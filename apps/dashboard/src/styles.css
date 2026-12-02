@@ -273,3 +273,46 @@ meter {
 .features th {
   width: 55%;
 }
+
+.points {
+  padding-left: 1.2rem;
+}
+.points li {
+  margin: 0.3rem 0;
+}
+.fact {
+  font-size: 0.7rem;
+  padding: 0 0.3rem;
+  margin-left: 0.15rem;
+  border-radius: 4px;
+  background: #edf2ff;
+  color: var(--accent);
+  text-decoration: none;
+  cursor: help;
+}
+.suggest-reject {
+  border-color: var(--danger);
+  color: var(--danger);
+}
+.suggest-approve {
+  border-color: var(--ok);
+  color: var(--ok);
+}
+.facts-list {
+  padding-left: 1.2rem;
+}
+.search input {
+  flex: 1;
+  min-width: 18rem;
+}
+.filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+  align-items: center;
+  margin: 1rem 0;
+}
+.badge.warn {
+  border-color: var(--warn);
+  color: var(--warn);
+}

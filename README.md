@@ -379,6 +379,42 @@ Each case shows what an analyst needs to decide:
 - 9 API tests against real MongoDB: priorities, simultaneous claims, lease takeover, stale verdicts, labels feeding the catch rates, cancel and refund, who may refund, merchant scoping.
 - 10 dashboard tests (Testing Library) against a fake API: sign-in and resuming after a reload, the shared token refresh, working a case end to end, refund only for owners, a case held by someone else, handing back.
 
+## Fraud: the AI analyst
+
+A language model helps the analyst, under three rules: it only sees facts, it can't act, and it can't write queries ([`ai/`](apps/api/src/ai/analysis.ts)). Off by default (`AI_PROVIDER=none`), and the rest of PayGuard doesn't need it. With `AI_PROVIDER=gemini` and `GEMINI_API_KEY` set, it uses Gemini.
+
+**Case summaries** (`POST /v1/risk/reviews/{id}/analysis`, a button on the case in the dashboard):
+
+- **Facts only.** The model gets a numbered list of facts about the case and nothing else: the rule hits and their values, the risk model's score and the features behind it, the customer's history and earlier verdicts, similar past cases ([`facts.ts`](apps/api/src/ai/facts.ts)). It writes a few points and a suggestion (approve, reject, unsure).
+- **Every point is checked against its facts** ([`grounding.ts`](apps/api/src/ai/grounding.ts)). A point must cite facts that exist, and every number it states must appear in the facts it cites (₹2,50,000 and 250000 count as the same). A point that fails is **removed**, and the count is shown: a reviewer acting on an invented "7 earlier chargebacks" is worse than a shorter summary. If nothing it said holds up, the suggestion becomes "unsure".
+- **Advisory.** The analyst decides. The suggestion never resolves a case.
+- **Cached by its facts.** Opening a case twice costs one call. New information (the customer pays again, a similar case gets a verdict) changes the facts' hash and gets a fresh summary. Tokens and cost are recorded with each one.
+
+**Customer details are masked** before anything leaves ([`pii.ts`](apps/api/src/ai/pii.ts)):
+
+- **Emails:** first letter and domain (`k***@mailinator.com`). The domain matters, the name doesn't.
+- **IPs:** the /24 network.
+- **Phones:** the last two digits.
+- **Device and payment ids:** stable aliases.
+- **Backstop:** a final scrub catches anything shaped like an email, a full IP or a phone number that a future field forgets to mask.
+
+A test checks the prompt for a real case contains none of them.
+
+**Similar past cases** (`GET /v1/risk/reviews/{id}/similar`, no model call): the nearest earlier payments with a known outcome, in the risk model's own feature space ([`similar.ts`](apps/api/src/ai/similar.ts)). The same columns the model scores, standardised over the pool, with missing values counted as average. It's an exact nearest-neighbour scan over the merchant's latest 5,000 labelled decisions. MongoDB's vector search needs Atlas, and at this size an exact scan takes milliseconds.
+
+**Search in plain English** (`POST /v1/payment_intents/search`, "Search payments" in the dashboard): "failed payments over ₹5,000 from gmail yesterday" ([`search.ts`](apps/api/src/ai/search.ts)).
+
+- **Filters, not queries.** The model doesn't write a query. It fills in a **fixed set of filters**, each validated: known statuses and risk decisions, bounded amounts, real ISO dates, an email domain of letters, digits and dots. The code then builds the MongoDB query from them, always within the caller's merchant and mode.
+- **The worst a manipulated model can do** is pick the wrong filters. The response shows the filters, so a misreading is visible, and anything it couldn't express comes back as `unsupported` instead of being guessed. An answer with anything else in it, like a `$where`, is refused.
+- **Relative dates** ("yesterday", "since 1 November") are resolved in India time against the current time, which is given to the model.
+
+**Evaluation.** A fixed set ([`ai/evals/`](apps/api/src/ai/evals/search.json)):
+
+- 12 search questions with their exact expected filters, including a prompt injection and an unanswerable one.
+- 3 cases with a clear (or deliberately unclear) verdict.
+
+The scorer compares dates as instants and lists as sets, and counts a filter nobody asked for as a miss. `npm run eval:ai -w apps/api` runs it against the configured model (about 15 small calls, under a cent) and fails below the thresholds (80% of searches exact, 90% of points grounded). The tests run the same scorer against fake models, a perfect one and a careless one, so the harness itself is tested. **No test ever calls a paid API.**
+
 ## Reconciliation and settlements
 
 Webhooks and the reconciler keep each payment right as it happens. Once a night, a BullMQ job checks the previous day as a whole, from Razorpay's side, the way a finance team would ([`reconciliation/service.ts`](apps/api/src/reconciliation/service.ts)):

@@ -1,6 +1,7 @@
 import type { Redis } from "ioredis";
 import type { Connection } from "mongoose";
 
+import type { AiClient } from "../ai/client.js";
 import type { Config } from "../config.js";
 import type { Logger } from "../logger.js";
 import type { Models } from "../models/index.js";
@@ -23,4 +24,6 @@ export type RouteDeps = {
   webhooks: WebhookDeps;
   /** DNS, for checking webhook URLs; tests pass a fake. */
   lookup: Lookup;
+  /** The language model behind the AI analyst (disabled unless configured); tests pass a fake */
+  ai: AiClient;
 };

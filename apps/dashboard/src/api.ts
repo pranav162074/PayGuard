@@ -4,7 +4,16 @@
  * API set, scoped to /v1/auth, that this code never sees. On a 401 the client refreshes
  * once and retries, so a 15-minute access token expiring mid-review is invisible.
  */
-import type { Mode, ReviewDetail, ReviewList, Review, Session } from "./types";
+import type {
+  Analysis,
+  Mode,
+  ReviewDetail,
+  ReviewList,
+  Review,
+  SearchResult,
+  Session,
+  SimilarCase,
+} from "./types";
 
 export class ApiError extends Error {
   override name = "ApiError";
@@ -139,6 +148,24 @@ export class Api {
     return this.call<Review>(`/v1/risk/reviews/${encodeURIComponent(id)}/resolve?mode=${mode}`, {
       method: "POST",
       body,
+    });
+  }
+
+  analysis(mode: Mode, id: string, force = false) {
+    return this.call<Analysis>(`/v1/risk/reviews/${encodeURIComponent(id)}/analysis?mode=${mode}`, {
+      method: "POST",
+      body: force ? { force: true } : {},
+    });
+  }
+  similar(mode: Mode, id: string) {
+    return this.call<{ data: SimilarCase[] }>(
+      `/v1/risk/reviews/${encodeURIComponent(id)}/similar?mode=${mode}`,
+    );
+  }
+  search(mode: Mode, query: string) {
+    return this.call<SearchResult>(`/v1/payment_intents/search?mode=${mode}`, {
+      method: "POST",
+      body: { query },
     });
   }
 }

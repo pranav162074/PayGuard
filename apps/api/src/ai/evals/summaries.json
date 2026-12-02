@@ -1,0 +1,46 @@
+{
+  "cases": [
+    {
+      "name": "card testing pattern",
+      "expected": "reject",
+      "facts": [
+        "The payment is ₹45 (INR), status requires_payment",
+        "Customer email: x***@mailinator.com",
+        "Rule \"Throwaway email address\" (builtin) said review because disposable_email=true",
+        "The risk model (gbdt-20261130-ab12cd) scored it 94% and said block",
+        "Model: \"velocity.ip.10m\" raised the score by 2.80 log-odds",
+        "This device paid as 6 different emails in 24 hours",
+        "9 attempts from this network in the last hour",
+        "This email has made no other payments here",
+        "Of the 5 most similar past payments with a known outcome, 5 were fraud"
+      ]
+    },
+    {
+      "name": "a regular buying a gift",
+      "expected": "approve",
+      "facts": [
+        "The payment is ₹18,500 (INR), status succeeded",
+        "Customer email: a***@gmail.com",
+        "Rule \"Large first payment\" (merchant) said review because amount=1850000",
+        "The risk model (gbdt-20261130-ab12cd) scored it 31% and said review",
+        "The device has been used with this email before",
+        "This customer has 14 earlier successful payments here",
+        "This email made 14 other payments here: 14 succeeded",
+        "Of the 5 most similar past payments with a known outcome, 0 were fraud"
+      ]
+    },
+    {
+      "name": "mixed signals",
+      "expected": "unsure",
+      "facts": [
+        "The payment is ₹6,200 (INR), status succeeded",
+        "Customer email: r***@outlook.com",
+        "The risk model (gbdt-20261130-ab12cd) scored it 58% and said review",
+        "The device is new for this email",
+        "This customer has 3 earlier successful payments here",
+        "It was made at 3:00 India time",
+        "Of the 5 most similar past payments with a known outcome, 2 were fraud"
+      ]
+    }
+  ]
+}
