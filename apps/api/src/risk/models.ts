@@ -217,6 +217,8 @@ export const riskReviewSchema = new Schema(
       ),
       default: null,
     },
+    // The AI analyst's summary, cached: regenerated only when the facts behind it change
+    analysis: { type: Schema.Types.Mixed, default: null },
     history: {
       type: [
         new Schema(

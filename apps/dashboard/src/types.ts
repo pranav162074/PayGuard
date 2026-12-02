@@ -85,3 +85,38 @@ export type ReviewDetail = Review & {
 };
 
 export type ReviewList = { open: number; data: Review[] };
+
+export type Analysis = {
+  headline: string;
+  points: { text: string; facts: string[] }[];
+  points_removed: number;
+  recommendation: "approve" | "reject" | "unsure";
+  confidence: "low" | "medium" | "high";
+  facts: { id: string; text: string }[];
+  model: string;
+  usage: { input_tokens: number; output_tokens: number; cost_usd: number };
+  generated_at: string;
+};
+
+export type SimilarCase = {
+  decision: string;
+  payment_intent: string;
+  label: "fraud" | "legit";
+  label_source: string;
+  amount: number;
+  engine_decision: string;
+  distance: number;
+  created_at: string;
+};
+
+export type Payment = {
+  id: string;
+  status: string;
+  amount: number;
+  currency: string;
+  customer: { email: string | null };
+  risk: { decision: string } | null;
+  created_at: string;
+};
+
+export type SearchResult = { filters: Record<string, unknown>; data: Payment[] };

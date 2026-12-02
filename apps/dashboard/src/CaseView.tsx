@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 
+import { AnalysisPanel, SimilarPanel } from "./AiPanels";
 import { ApiError, type Api } from "./api";
 import { ago, featureValue, label, money, timeLeft } from "./format";
 import type { Mode, ReviewDetail, Session } from "./types";
@@ -257,6 +258,11 @@ export function CaseView({
           </div>
         )}
       </section>
+
+      <div className="columns">
+        <AnalysisPanel api={api} mode={mode} id={review.id} />
+        <SimilarPanel api={api} mode={mode} id={review.id} />
+      </div>
 
       <div className="columns">
         <section className="panel" aria-label="Why it was flagged">

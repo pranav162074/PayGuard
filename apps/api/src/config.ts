@@ -109,6 +109,20 @@ const schema = z.object({
   // than the timeout). "review" keeps payments flowing with a person checking them.
   RISK_FAIL_MODE: z.enum(["review", "allow"]).default("review"),
   RISK_REDIS_TIMEOUT_MS: z.coerce.number().int().min(5).max(1000).default(40),
+
+  // The AI analyst (case summaries, plain-English payment search). "none" turns it off;
+  // the rest of PayGuard doesn't need it. Tests never call a real model.
+  AI_PROVIDER: z.enum(["none", "gemini"]).default("none"),
+  GEMINI_API_KEY: z.string().min(20).optional(),
+  AI_MODEL: z
+    .string()
+    .regex(/^[a-z0-9.-]+$/)
+    .default("gemini-3.8-flash"),
+  AI_TIMEOUT_MS: z.coerce.number().int().min(1000).max(120_000).default(20_000),
+  AI_API_URL: z.url({ protocol: /^https?$/ }).default("https://generativelanguage.googleapis.com"),
+  // List prices per million tokens, for the cost recorded with each summary
+  AI_INPUT_USD_PER_MTOK: z.coerce.number().min(0).default(1.5),
+  AI_OUTPUT_USD_PER_MTOK: z.coerce.number().min(0).default(7.5),
 });
 
 export type GatewayKeys = { keyId: string; keySecret: string };
@@ -144,6 +158,15 @@ export type Config = {
   reconcile: { intervalSeconds: number; afterSeconds: number };
   reconciliation: { cron: string | null; timezone: string; overdueDays: number };
   risk: { failMode: "review" | "allow"; redisTimeoutMs: number };
+  ai: {
+    provider: "none" | "gemini";
+    apiKey: string | null;
+    model: string;
+    timeoutMs: number;
+    apiUrl: string;
+    inputUsdPerMTok: number;
+    outputUsdPerMTok: number;
+  };
   webhooks: {
     secretsKey: string;
     allowPrivateUrls: boolean;
@@ -185,6 +208,11 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   if (c.NODE_ENV === "production" && c.WEBHOOK_ALLOW_PRIVATE_URLS) {
     throw new ConfigError(
       "Invalid configuration:\n  WEBHOOK_ALLOW_PRIVATE_URLS: Not allowed in production",
+    );
+  }
+  if (c.AI_PROVIDER === "gemini" && !c.GEMINI_API_KEY) {
+    throw new ConfigError(
+      "Invalid configuration:\n  GEMINI_API_KEY: Needed when AI_PROVIDER=gemini",
     );
   }
   const keyPairs = [
@@ -249,6 +277,15 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
       afterSeconds: c.RECONCILE_AFTER_SECONDS,
     },
     risk: { failMode: c.RISK_FAIL_MODE, redisTimeoutMs: c.RISK_REDIS_TIMEOUT_MS },
+    ai: {
+      provider: c.AI_PROVIDER,
+      apiKey: c.GEMINI_API_KEY ?? null,
+      model: c.AI_MODEL,
+      timeoutMs: c.AI_TIMEOUT_MS,
+      apiUrl: c.AI_API_URL.replace(/\/+$/, ""),
+      inputUsdPerMTok: c.AI_INPUT_USD_PER_MTOK,
+      outputUsdPerMTok: c.AI_OUTPUT_USD_PER_MTOK,
+    },
     reconciliation: {
       cron: c.RECONCILIATION_CRON.trim() || null,
       timezone: c.RECONCILIATION_TIMEZONE,

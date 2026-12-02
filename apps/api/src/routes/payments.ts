@@ -94,7 +94,7 @@ const testActionBody = z.strictObject({
     .optional(),
 });
 
-function modeOf(req: Request): KeyMode {
+export function modeOf(req: Request): KeyMode {
   const principal = principalOf(req);
   if (principal.kind === "api_key") return principal.mode;
   return parse(z.object({ mode: z.enum(KEY_MODES).default("test") }), req.query).mode;

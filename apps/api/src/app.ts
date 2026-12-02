@@ -25,6 +25,8 @@ import { meRouter } from "./routes/me.js";
 import { paymentsRouter } from "./routes/payments.js";
 import { teamRouter } from "./routes/team.js";
 import { reconciliationRouter } from "./routes/reconciliation.js";
+import { createAi, type AiClient } from "./ai/client.js";
+import { aiRouter } from "./routes/ai.js";
 import { reviewsRouter } from "./routes/reviews.js";
 import { riskRouter } from "./routes/risk.js";
 import { webhookEndpointsRouter } from "./routes/webhookEndpoints.js";
@@ -44,6 +46,8 @@ export type AppDeps = {
   razorpayFetch?: Fetch;
   /** DNS for webhook URLs; tests pass a fake to play private and rebinding hosts. */
   webhookLookup?: Lookup;
+  /** The AI analyst's model; tests pass a scripted fake, so no test calls a paid API */
+  ai?: AiClient;
 };
 
 export type App = Express & {
@@ -60,6 +64,7 @@ export function createApp({
   now,
   razorpayFetch,
   webhookLookup = systemLookup,
+  ai,
 }: AppDeps): App {
   const app = express() as App;
   app.disable("x-powered-by");
@@ -92,6 +97,7 @@ export function createApp({
     gateways: createGateways(config, razorpayFetch),
     webhooks,
     lookup: webhookLookup,
+    ai: ai ?? createAi(config),
   };
 
   app.use(requestId);
@@ -130,6 +136,9 @@ export function createApp({
   app.use(teamRouter(deps));
   app.use(apiKeysRouter(deps));
   app.use(ledgerRouter(deps));
+  // Before the payments router: /v1/payment_intents/search isn't a payment intent's id, and
+  // shouldn't pass through that router's authentication (and rate limit) twice
+  app.use(aiRouter(deps));
   app.use(paymentsRouter(deps));
   app.use(checkoutRouter(deps));
   app.use(webhookEndpointsRouter(deps));
