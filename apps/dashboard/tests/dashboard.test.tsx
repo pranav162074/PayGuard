@@ -110,7 +110,13 @@ function fakeServer(
     const r = reviews.get(id);
     if (r) r.claim = { user: "u_ravi", name: "Ravi", expires_at: minutes(8), mine: false };
   }
-  const calls: { method: string; path: string; body: unknown; auth: string | null }[] = [];
+  const calls: {
+    method: string;
+    path: string;
+    search: string;
+    body: unknown;
+    auth: string | null;
+  }[] = [];
   let token = options.signedIn ? "token-1" : null;
   let refreshCookie = Boolean(options.signedIn);
   let tokenValid = true;
@@ -132,7 +138,7 @@ function fakeServer(
     const method = init?.method ?? "GET";
     const body = init?.body ? JSON.parse(String(init.body)) : null;
     const auth = new Headers(init?.headers).get("Authorization");
-    calls.push({ method, path: url.pathname, body, auth });
+    calls.push({ method, path: url.pathname, search: url.search, body, auth });
     if (url.pathname === "/v1/auth/login") {
       if (body.password !== "right password")
         return error(401, "invalid_credentials", "Invalid email or password");
@@ -216,6 +222,22 @@ function fakeServer(
             engine_decision: "allow",
             distance: 1.2,
             created_at: minutes(-2000),
+          },
+        ],
+      });
+    }
+    if (url.pathname === "/v1/analytics/daily") return json(200, daily());
+    if (url.pathname === "/v1/analytics/breakdown") {
+      return json(200, {
+        methods: [{ method: "upi", succeeded: 9, failed: 1, volume: 900_000, success_rate: 0.9 }],
+        failure_reasons: [{ reason: "insufficient_funds", count: 1 }],
+        risk_rules: [
+          {
+            rule: "builtin-disposable-email",
+            name: "Throwaway email address",
+            review: 2,
+            block: 0,
+            confirmed_fraud: 1,
           },
         ],
       });
@@ -488,6 +510,102 @@ describe("the AI analyst", () => {
     expect(server.calls.find((c) => c.path === "/v1/payment_intents/search")?.body).toEqual({
       query: "failed payments over 5000 rupees in Pune",
     });
+  });
+});
+
+/** Three days of numbers; the middle one had no risk decisions (a gap, not a zero) */
+function daily() {
+  const day = (date: string, volume: number, succeeded: number, failed: number, risk: number[]) => {
+    const [decisions = 0, block = 0, review = 0, fraud = 0] = risk;
+    const rate = (n: number) => (decisions ? n / decisions : null);
+    return {
+      date,
+      payments: {
+        created: succeeded + failed,
+        succeeded,
+        failed,
+        canceled: 0,
+        open: 0,
+        volume,
+        fees: 0,
+      },
+      refunds: { count: 0, amount: 0 },
+      risk: { decisions, allow: decisions - block - review, review, block, fraud, legit: 0 },
+      success_rate: succeeded + failed ? succeeded / (succeeded + failed) : null,
+      conversion_rate: null,
+      block_rate: rate(block),
+      review_rate: rate(review),
+      fraud_rate: rate(fraud),
+      refund_rate: null,
+    };
+  };
+  const days = [
+    day("2026-11-29", 300_000, 3, 1, [4, 1, 1, 0]),
+    day("2026-11-30", 0, 0, 0, []),
+    day("2026-12-01", 600_000, 6, 0, [6, 0, 1, 1]),
+  ];
+  return {
+    from: "2026-11-29",
+    to: "2026-12-01",
+    timezone: "Asia/Kolkata",
+    source: "rollup",
+    computed_at: minutes(-1),
+    days,
+    totals: {
+      ...day("2026-12-01", 900_000, 9, 1, [10, 1, 2, 1]),
+      date: undefined,
+    },
+  };
+}
+
+const tile = (label: string) =>
+  screen.getByText(label, { selector: ".tile-label" }).parentElement?.textContent ?? "";
+
+describe("analytics", () => {
+  it("shows the totals and a chart for each measure, with a table behind each", async () => {
+    const server = fakeServer({ signedIn: true });
+    const user = userEvent.setup();
+    render(<App fetcher={server.fetcher} />);
+    await user.click(await screen.findByRole("link", { name: "Analytics" }));
+    await screen.findByText("Success rate", { selector: ".tile-label" });
+    expect(tile("Volume")).toContain("₹9,000.00");
+    expect(tile("Success rate")).toContain("90%"); // 9 of 10 finished
+    expect(tile("Blocked")).toContain("1 of 10 checks");
+    expect(screen.getByText(/Updated 1m ago/)).toBeTruthy();
+
+    expect(screen.getByRole("img", { name: "Volume of successful payments per day" })).toBeTruthy();
+    expect(screen.getByRole("img", { name: "Success rate per day" })).toBeTruthy();
+    const risk = screen.getByRole("img", { name: "Risk decisions per day" });
+    // Three series: a legend, and each line labelled at its end
+    for (const name of ["Blocked", "Sent to review", "Confirmed fraud"]) {
+      expect(within(risk).getByText(name)).toBeTruthy();
+    }
+    expect(screen.getAllByText("Show as table")).toHaveLength(3);
+    // Each day has a hover target that says its numbers
+    expect(risk.querySelectorAll("title")[0]?.textContent).toMatch(/Blocked 25%/);
+
+    expect(screen.getByText("Throwaway email address")).toBeTruthy();
+    expect(screen.getByText(/insufficient funds/)).toBeTruthy();
+  });
+
+  it("switches range and asks the API for that many days", async () => {
+    const server = fakeServer({ signedIn: true });
+    const user = userEvent.setup();
+    render(<App fetcher={server.fetcher} />);
+    await user.click(await screen.findByRole("link", { name: "Analytics" }));
+    await screen.findByText("Volume", { selector: ".tile-label" });
+    expect(server.calls.find((c) => c.path === "/v1/analytics/daily")?.search).toBe(
+      "?mode=test&days=30",
+    );
+    await user.click(screen.getByRole("button", { name: "7 days" }));
+    await waitFor(() => {
+      expect(server.calls.filter((c) => c.path === "/v1/analytics/daily").at(-1)?.search).toBe(
+        "?mode=test&days=7",
+      );
+    });
+    expect(screen.getByRole("button", { name: "7 days" }).getAttribute("aria-pressed")).toBe(
+      "true",
+    );
   });
 });
 

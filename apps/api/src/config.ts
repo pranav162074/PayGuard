@@ -123,6 +123,26 @@ const schema = z.object({
   // List prices per million tokens, for the cost recorded with each summary
   AI_INPUT_USD_PER_MTOK: z.coerce.number().min(0).default(1.5),
   AI_OUTPUT_USD_PER_MTOK: z.coerce.number().min(0).default(7.5),
+
+  // Analytics. Days are calendar days in this time zone (a payment at 23:30 IST counts on
+  // that day, not the next UTC one). Daily totals are kept current by a change stream; "false"
+  // keeps this instance from running it (any instance may run it: recomputing is idempotent)
+  ANALYTICS_TIMEZONE: z
+    .string()
+    .refine((tz) => {
+      try {
+        new Intl.DateTimeFormat("en-US", { timeZone: tz });
+        return true;
+      } catch {
+        return false;
+      }
+    }, "Not a known IANA time zone")
+    .default("Asia/Kolkata"),
+  ANALYTICS_STREAM: flag.default(true),
+  // Changes are collected this long, then each touched day is recomputed once
+  ANALYTICS_FLUSH_MS: z.coerce.number().int().min(10).max(60_000).default(1000),
+  // Days rebuilt from scratch when the stream can't resume (first start, oplog rolled over)
+  ANALYTICS_REBUILD_DAYS: z.coerce.number().int().min(1).max(730).default(90),
 });
 
 export type GatewayKeys = { keyId: string; keySecret: string };
@@ -158,6 +178,7 @@ export type Config = {
   reconcile: { intervalSeconds: number; afterSeconds: number };
   reconciliation: { cron: string | null; timezone: string; overdueDays: number };
   risk: { failMode: "review" | "allow"; redisTimeoutMs: number };
+  analytics: { timezone: string; stream: boolean; flushMs: number; rebuildDays: number };
   ai: {
     provider: "none" | "gemini";
     apiKey: string | null;
@@ -277,6 +298,12 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
       afterSeconds: c.RECONCILE_AFTER_SECONDS,
     },
     risk: { failMode: c.RISK_FAIL_MODE, redisTimeoutMs: c.RISK_REDIS_TIMEOUT_MS },
+    analytics: {
+      timezone: c.ANALYTICS_TIMEZONE,
+      stream: c.ANALYTICS_STREAM,
+      flushMs: c.ANALYTICS_FLUSH_MS,
+      rebuildDays: c.ANALYTICS_REBUILD_DAYS,
+    },
     ai: {
       provider: c.AI_PROVIDER,
       apiKey: c.GEMINI_API_KEY ?? null,

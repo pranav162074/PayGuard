@@ -1,3 +1,4 @@
+import { startDailyTotals } from "./analytics/stream.js";
 import { createApp, ensureIndexes } from "./app.js";
 import { loadConfig } from "./config.js";
 import { connectMongo } from "./db.js";
@@ -83,6 +84,17 @@ async function main(): Promise<void> {
     config.webhooks.dispatchIntervalMs > 0 ? startWebhookWorker(webhookDeps) : null;
   // Last night's reconciliation; BullMQ runs it once however many instances start this
   const stopReconciliation = await startReconciliationScheduler(checkoutDeps, config);
+  // Daily totals for the analytics charts, kept current from the database's change stream
+  const dailyTotals = config.analytics.stream
+    ? startDailyTotals({
+        mongo,
+        models: app.locals.models,
+        logger,
+        timezone: config.analytics.timezone,
+        flushMs: config.analytics.flushMs,
+        rebuildDays: config.analytics.rebuildDays,
+      })
+    : null;
   const server = app.listen(config.port, () => {
     logger.info({ port: config.port, env: config.nodeEnv }, "PayGuard API listening");
   });
@@ -101,7 +113,12 @@ async function main(): Promise<void> {
     force.unref();
     server.close(() => {
       // Let in-flight deliveries finish before the databases close under them
-      void Promise.allSettled([stopDispatcher(), webhookWorker?.close(), stopReconciliation()])
+      void Promise.allSettled([
+        stopDispatcher(),
+        webhookWorker?.close(),
+        stopReconciliation(),
+        dailyTotals?.stop(),
+      ])
         .then(() => Promise.allSettled([webhookDeps.close()]))
         .then(() => Promise.allSettled([mongo.close(), redis.quit()]))
         .then(() => {

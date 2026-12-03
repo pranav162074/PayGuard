@@ -415,6 +415,47 @@ A test checks the prompt for a real case contains none of them.
 
 The scorer compares dates as instants and lists as sets, and counts a filter nobody asked for as a miss. `npm run eval:ai -w apps/api` runs it against the configured model (about 15 small calls, under a cent) and fails below the thresholds (80% of searches exact, 90% of points grounded). The tests run the same scorer against fake models, a perfect one and a careless one, so the harness itself is tested. **No test ever calls a paid API.**
 
+## Analytics
+
+Volume, success rate and fraud rate per day, on the dashboard's **Analytics** page and over the API ([`analytics/`](apps/api/src/analytics/pipelines.ts)).
+
+**What each number means.** Days are calendar days in India time (`ANALYTICS_TIMEZONE`), so a payment at 23:30 IST counts on that evening, not on the next UTC day.
+
+- **Payments** count on the day they were created: of the payments started on Tuesday, how many went through. Volume is what succeeded payments took.
+- **Success rate** is succeeded out of finished attempts (succeeded + failed). A customer who never paid isn't a failure. Conversion (succeeded out of everything started) is reported too.
+- **Refunds** count on the day they were made. Refund rate is refunded amount over volume.
+- **Risk:** the share of each day's risk decisions that blocked or sent to review, and the share later **confirmed as fraud** (labelled by a reviewer, the merchant or a chargeback).
+
+**One definition, two ways to read it.** The numbers are MongoDB aggregation pipelines, and they're the only definition ([`pipelines.ts`](apps/api/src/analytics/pipelines.ts)). Each starts with a `$match` on merchant, mode and creation time that the collections' existing indexes serve.
+
+- **Daily totals.** One small document per merchant, mode and day stores what the pipelines return for that day. Charts read these.
+- **`?source=live`** runs the pipelines directly. The tests check the stored totals equal the live numbers exactly.
+
+**Kept current by a change stream** ([`stream.ts`](apps/api/src/analytics/stream.ts)). The API watches payments, refunds and risk decisions:
+
+- **Recompute, don't count.** A change marks its day dirty. Every second the dirty days are recomputed from the source collections, then the stream's resume token is saved. A change stream delivers each change at least once (after a crash it resumes from the last saved token, and changes since are seen again). An increment applied twice is wrong forever; a recompute applied twice is the same recompute. It also doesn't need to know a payment's previous status, which change streams don't give.
+- **Only changes that move a number.** The reconciler updates payments constantly (`gateway.checkedAt`); those are ignored.
+- **Restarts resume** from the saved token. If the stream can't resume (it was down longer than the oplog's history, or the token is unusable), the last `ANALYTICS_REBUILD_DAYS` days are rebuilt from scratch and the stream starts again. It opens before the rebuild starts, so a change during the rebuild is seen by both, never by neither.
+- **Several instances** can each run it: recomputing is idempotent. `ANALYTICS_STREAM=false` keeps an instance out.
+
+**Measured** in the sandbox this was built in, 200,000 payments over 90 days:
+
+|                                                    | median |
+| -------------------------------------------------- | ------ |
+| A 90-day chart from the pipelines (`?source=live`) | 635 ms |
+| The same chart from the daily totals               | 1.6 ms |
+| Recomputing one day after a change                 | 10 ms  |
+| Rebuilding all 90 days from scratch                | 0.8 s  |
+
+| Endpoint                                                           |                                                                                                                                                        |
+| ------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `GET /v1/analytics/daily?days=30` (or `from`, `to`; `source=live`) | Every day of the range, zeros included, with rates and totals. Up to a year from the totals, 92 days live. `computed_at` says how fresh the totals are |
+| `GET /v1/analytics/breakdown?days=30`                              | Success by payment method, the top decline reasons, and which risk rules stopped payments (with how many were then confirmed as fraud)                 |
+
+Both need `analytics:read` (owner, developer, analyst). API keys can't read analytics: they're for taking payments.
+
+On the dashboard: totals, volume per day, success rate per day, and the blocked/review/fraud shares, over 7, 30 or 90 days. The charts are plain SVG with no library. Each has a tooltip per day and a table view, and the three fraud lines are labelled directly, not told apart by colour alone.
+
 ## Reconciliation and settlements
 
 Webhooks and the reconciler keep each payment right as it happens. Once a night, a BullMQ job checks the previous day as a whole, from Razorpay's side, the way a finance team would ([`reconciliation/service.ts`](apps/api/src/reconciliation/service.ts)):

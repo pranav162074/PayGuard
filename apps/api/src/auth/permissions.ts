@@ -13,6 +13,7 @@ export const PERMISSIONS = [
   "reconciliation:read",
   "reconciliation:manage",
   "risk:manage",
+  "analytics:read",
 ] as const;
 export type Permission = (typeof PERMISSIONS)[number];
 
@@ -29,6 +30,7 @@ export const ROLE_PERMISSIONS: Record<Role, ReadonlySet<Permission>> = {
     "reconciliation:read",
     "reconciliation:manage",
     "risk:manage",
+    "analytics:read",
   ]),
   analyst: new Set([
     "team:read",
@@ -36,6 +38,7 @@ export const ROLE_PERMISSIONS: Record<Role, ReadonlySet<Permission>> = {
     "risk:review",
     "webhooks:read",
     "reconciliation:read",
+    "analytics:read",
   ]),
 };
 

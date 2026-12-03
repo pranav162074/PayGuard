@@ -1,4 +1,11 @@
 import {
+  analyticsStateSchema,
+  dailyTotalSchema,
+  type AnalyticsModels,
+  type AnalyticsState,
+  type DailyTotal,
+} from "../analytics/models.js";
+import {
   ledgerAccountSchema,
   ledgerEntrySchema,
   ledgerPostingSchema,
@@ -162,6 +169,7 @@ export type Models = LedgerModels &
   PaymentModels &
   WebhookModels &
   ReconciliationModels &
+  AnalyticsModels &
   RiskModels & {
     User: Model<User>;
     Merchant: Model<Merchant>;
@@ -244,6 +252,12 @@ export function registerModels(connection: Connection): Models {
       "WebhookDelivery",
       webhookDeliverySchema,
       "webhook_deliveries",
+    ),
+    DailyTotal: connection.model<DailyTotal>("DailyTotal", dailyTotalSchema, "analytics_daily"),
+    AnalyticsState: connection.model<AnalyticsState>(
+      "AnalyticsState",
+      analyticsStateSchema,
+      "analytics_state",
     ),
     LedgerPosting: connection.model<LedgerPosting>(
       "LedgerPosting",

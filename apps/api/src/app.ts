@@ -15,6 +15,7 @@ import { requestId } from "./middleware/requestId.js";
 import { ensureIndexes, registerModels, type Models } from "./models/index.js";
 import { createGateways } from "./payments/checkout.js";
 import { RateLimiter } from "./ratelimit.js";
+import { analyticsRouter } from "./routes/analytics.js";
 import { apiKeysRouter } from "./routes/apiKeys.js";
 import { authRouter } from "./routes/auth.js";
 import { checkoutRouter } from "./routes/checkout.js";
@@ -143,6 +144,7 @@ export function createApp({
   app.use(checkoutRouter(deps));
   app.use(webhookEndpointsRouter(deps));
   app.use(reconciliationRouter(deps));
+  app.use(analyticsRouter(deps));
   // Before riskRouter: /v1/risk/reviews is its own router
   app.use(reviewsRouter(deps));
   app.use(riskRouter(deps));
