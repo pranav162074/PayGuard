@@ -6,6 +6,8 @@
  */
 import type {
   Analysis,
+  Breakdown,
+  Daily,
   Mode,
   ReviewDetail,
   ReviewList,
@@ -167,5 +169,13 @@ export class Api {
       method: "POST",
       body: { query },
     });
+  }
+
+  /** The last `days` days, today included (today as the API's time zone has it) */
+  daily(mode: Mode, days: number) {
+    return this.call<Daily>(`/v1/analytics/daily?mode=${mode}&days=${days}`);
+  }
+  breakdown(mode: Mode, days: number) {
+    return this.call<Breakdown>(`/v1/analytics/breakdown?mode=${mode}&days=${days}`);
   }
 }

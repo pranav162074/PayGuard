@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 
+import { Analytics } from "./Analytics";
 import { Api } from "./api";
 import { CaseView } from "./CaseView";
 import { Login } from "./Login";
@@ -10,8 +11,9 @@ import type { Mode, Session } from "./types";
 /** "#/reviews/rv_123" → the case; anything else → the queue */
 function route(
   hash: string,
-): { page: "queue" } | { page: "search" } | { page: "case"; id: string } {
+): { page: "queue" } | { page: "search" } | { page: "analytics" } | { page: "case"; id: string } {
   if (hash === "#/search") return { page: "search" };
+  if (hash === "#/analytics") return { page: "analytics" };
   const match = /^#\/reviews\/([A-Za-z0-9_]+)$/.exec(hash);
   return match?.[1] ? { page: "case", id: match[1] } : { page: "queue" };
 }
@@ -77,6 +79,9 @@ export function App({ fetcher }: { fetcher?: typeof fetch } = {}) {
           <a href="#/search" aria-current={current.page === "search" ? "page" : undefined}>
             Search payments
           </a>
+          <a href="#/analytics" aria-current={current.page === "analytics" ? "page" : undefined}>
+            Analytics
+          </a>
         </nav>
         <div className="who">
           <label className="mode">
@@ -112,6 +117,8 @@ export function App({ fetcher }: { fetcher?: typeof fetch } = {}) {
       <main className="content">
         {current.page === "search" ? (
           <Search api={api} mode={mode} />
+        ) : current.page === "analytics" ? (
+          <Analytics api={api} mode={mode} />
         ) : current.page === "case" ? (
           <CaseView
             key={`${current.id}:${mode}`}

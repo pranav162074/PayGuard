@@ -120,3 +120,63 @@ export type Payment = {
 };
 
 export type SearchResult = { filters: Record<string, unknown>; data: Payment[] };
+
+export type DayNumbers = {
+  payments: {
+    created: number;
+    succeeded: number;
+    failed: number;
+    canceled: number;
+    open: number;
+    volume: number;
+    fees: number;
+  };
+  refunds: { count: number; amount: number };
+  risk: {
+    decisions: number;
+    allow: number;
+    review: number;
+    block: number;
+    fraud: number;
+    legit: number;
+  };
+};
+
+export type Rates = {
+  success_rate: number | null;
+  conversion_rate: number | null;
+  block_rate: number | null;
+  review_rate: number | null;
+  fraud_rate: number | null;
+  refund_rate: number | null;
+};
+
+export type AnalyticsDay = DayNumbers & Rates & { date: string };
+
+export type Daily = {
+  from: string;
+  to: string;
+  timezone: string;
+  source: "rollup" | "live";
+  computed_at: string | null;
+  days: AnalyticsDay[];
+  totals: DayNumbers & Rates;
+};
+
+export type Breakdown = {
+  methods: {
+    method: string;
+    succeeded: number;
+    failed: number;
+    volume: number;
+    success_rate: number | null;
+  }[];
+  failure_reasons: { reason: string; count: number }[];
+  risk_rules: {
+    rule: string;
+    name: string;
+    review: number;
+    block: number;
+    confirmed_fraud: number;
+  }[];
+};
