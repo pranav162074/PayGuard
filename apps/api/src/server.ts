@@ -5,6 +5,7 @@ import { connectMongo } from "./db.js";
 import { createLogger, type Logger } from "./logger.js";
 import { createGateways, reconcile, type CheckoutDeps } from "./payments/checkout.js";
 import { reconcileRefunds } from "./payments/refunds.js";
+import { startTracing } from "./observability/tracing.js";
 import { createRedis } from "./redis.js";
 import { startReconciliationScheduler } from "./reconciliation/schedule.js";
 import { startDispatcher, startWebhookWorker } from "./webhooks/queue.js";
@@ -51,7 +52,12 @@ async function main(): Promise<void> {
     // No .env file: use the real environment
   }
   const config = loadConfig();
+  // Before anything makes a span
+  const tracing = startTracing(config.observability);
   const logger = createLogger(config.logLevel);
+  if (config.observability.otlpEndpoint) {
+    logger.info({ endpoint: config.observability.otlpEndpoint }, "Exporting traces over OTLP");
+  }
 
   const mongo = await connectMongo(config.mongoUrl);
   const redis = createRedis(config.redisUrl, (err) => {
@@ -119,7 +125,8 @@ async function main(): Promise<void> {
         stopReconciliation(),
         dailyTotals?.stop(),
       ])
-        .then(() => Promise.allSettled([webhookDeps.close()]))
+        // The last spans out before exiting
+        .then(() => Promise.allSettled([webhookDeps.close(), tracing.shutdown()]))
         .then(() => Promise.allSettled([mongo.close(), redis.quit()]))
         .then(() => {
           logger.info("Shutdown complete");

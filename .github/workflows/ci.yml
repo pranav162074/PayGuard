@@ -37,3 +37,11 @@ jobs:
 
       - name: Build
         run: npm run build
+
+      # The Prometheus config and alert rules, checked by Prometheus's own tool (the tests
+      # already check every metric they use exists)
+      - name: Prometheus config and alert rules
+        run: |
+          docker run --rm -v "$PWD/observability/prometheus:/etc/prometheus:ro" \
+            --entrypoint promtool prom/prometheus:v3.16.0 \
+            check config /etc/prometheus/prometheus.yml

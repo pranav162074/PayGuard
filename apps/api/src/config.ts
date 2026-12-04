@@ -143,6 +143,16 @@ const schema = z.object({
   ANALYTICS_FLUSH_MS: z.coerce.number().int().min(10).max(60_000).default(1000),
   // Days rebuilt from scratch when the stream can't resume (first start, oplog rolled over)
   ANALYTICS_REBUILD_DAYS: z.coerce.number().int().min(1).max(730).default(90),
+
+  // Observability. /metrics needs `Authorization: Bearer <METRICS_TOKEN>`; without a token it's
+  // open in development and test, and off in production
+  METRICS_TOKEN: z.string().min(24, "At least 24 characters").optional(),
+  // Traces go to an OpenTelemetry collector (Jaeger, Tempo, Honeycomb...) over OTLP/HTTP.
+  // Without one, spans are still made, so log lines carry trace ids, but go nowhere
+  OTEL_EXPORTER_OTLP_ENDPOINT: z.url({ protocol: /^https?$/ }).optional(),
+  OTEL_SERVICE_NAME: z.string().min(1).default("payguard-api"),
+  // Share of traces kept (a request that arrives with a sampled parent is always kept)
+  TRACING_SAMPLE_RATIO: z.coerce.number().min(0).max(1).default(1),
 });
 
 export type GatewayKeys = { keyId: string; keySecret: string };
@@ -179,6 +189,14 @@ export type Config = {
   reconciliation: { cron: string | null; timezone: string; overdueDays: number };
   risk: { failMode: "review" | "allow"; redisTimeoutMs: number };
   analytics: { timezone: string; stream: boolean; flushMs: number; rebuildDays: number };
+  observability: {
+    /** Null: open (development, test) or off (production), see metricsEnabled */
+    metricsToken: string | null;
+    metricsEnabled: boolean;
+    otlpEndpoint: string | null;
+    serviceName: string;
+    sampleRatio: number;
+  };
   ai: {
     provider: "none" | "gemini";
     apiKey: string | null;
@@ -298,6 +316,13 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
       afterSeconds: c.RECONCILE_AFTER_SECONDS,
     },
     risk: { failMode: c.RISK_FAIL_MODE, redisTimeoutMs: c.RISK_REDIS_TIMEOUT_MS },
+    observability: {
+      metricsToken: c.METRICS_TOKEN ?? null,
+      metricsEnabled: c.METRICS_TOKEN !== undefined || c.NODE_ENV !== "production",
+      otlpEndpoint: c.OTEL_EXPORTER_OTLP_ENDPOINT ?? null,
+      serviceName: c.OTEL_SERVICE_NAME,
+      sampleRatio: c.TRACING_SAMPLE_RATIO,
+    },
     analytics: {
       timezone: c.ANALYTICS_TIMEZONE,
       stream: c.ANALYTICS_STREAM,

@@ -1,0 +1,22 @@
+# Prometheus for local development (docker compose --profile observability). Scrapes the
+# PayGuard API running on your machine (npm run dev), evaluates the alert rules, and keeps
+# exemplars: the trace ids attached to latency samples, which Grafana links to Jaeger.
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+rule_files:
+  - /etc/prometheus/alerts.yml
+
+scrape_configs:
+  - job_name: payguard-api
+    # Without METRICS_TOKEN, /metrics is open in development. With one, add:
+    #   authorization: { credentials: <the token> }
+    static_configs:
+      - targets: ["host.docker.internal:4000"]
+        labels:
+          service: payguard
+
+  - job_name: prometheus
+    static_configs:
+      - targets: ["localhost:9090"]

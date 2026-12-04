@@ -19,6 +19,7 @@
  * Running a day again is safe; it's how a fixed problem gets closed.
  */
 import type { Types } from "mongoose";
+import { reconciliationRuns } from "../observability/metrics.js";
 
 import { ApiError } from "../errors.js";
 import type { RazorpayPayment, RazorpayReconItem } from "../gateway/razorpay.js";
@@ -634,6 +635,7 @@ export async function runReconciliation(
       { mode: options.mode, date: options.date, ...payments, ...settlements, ...saved },
       "Reconciliation finished",
     );
+    reconciliationRuns.inc({ outcome: "completed" });
     return finished as ReconciliationRun;
   } catch (err) {
     await deps.models.ReconciliationRun.updateOne(
@@ -641,6 +643,7 @@ export async function runReconciliation(
       { $set: { status: "failed", finishedAt: new Date(), error: (err as Error).message } },
     );
     deps.logger.error({ err, mode: options.mode, date: options.date }, "Reconciliation failed");
+    reconciliationRuns.inc({ outcome: "failed" });
     throw err;
   }
 }

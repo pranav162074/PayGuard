@@ -5,6 +5,7 @@ import { GatewayError, type RazorpayRefund } from "../gateway/razorpay.js";
 import { ensureAccounts, postEntry } from "../ledger/service.js";
 import { refundLines } from "../ledger/templates.js";
 import type { Models } from "../models/index.js";
+import { currentTraceparent } from "../observability/tracing.js";
 import type { CheckoutDeps } from "./checkout.js";
 import { newId, refundedOf, type PaymentIntent, type Refund, type RefundStatus } from "./models.js";
 import { intentObject, refundJson as refundObject } from "./serialize.js";
@@ -48,6 +49,7 @@ async function recordEvent(
         mode: refund.mode,
         type,
         paymentIntentId: refund.paymentIntentId,
+        traceparent: currentTraceparent(),
         data: {
           refund_id: refund._id,
           status: refund.status,

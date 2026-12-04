@@ -1,0 +1,181 @@
+# Alerts about PayGuard. Every metric used here is checked to exist by
+# apps/api/tests/observability.test.ts, and the file by `promtool check rules` in CI.
+#
+# Severity: critical pages someone now (money or customers are affected), warning can wait
+# for working hours. Each alert says where to look first.
+groups:
+  - name: payguard-api
+    rules:
+      - alert: PayGuardApiDown
+        expr: up{job="payguard-api"} == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: PayGuard's API isn't answering /metrics
+          description: Prometheus can't scrape the API. Customers can't pay while it's down.
+
+      - alert: PayGuardServerErrors
+        expr: >
+          sum(rate(payguard_http_request_duration_seconds_count{status="5xx"}[5m]))
+            / sum(rate(payguard_http_request_duration_seconds_count[5m])) > 0.02
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "{{ $value | humanizePercentage }} of API requests fail with a server error"
+          description: >-
+            The dashboard's "Errors by route" panel shows which route; the API's logs carry
+            the trace id of each failed request.
+
+      - alert: PayGuardSlowApi
+        expr: >
+          histogram_quantile(0.95,
+            sum by (le) (rate(payguard_http_request_duration_seconds_bucket{route!~"/health/.*|/metrics"}[5m]))
+          ) > 0.5
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "API p95 latency is {{ $value | humanizeDuration }} (over 500 ms)"
+          description: The latency panel's exemplars open the trace of a slow request.
+
+  - name: payguard-payments
+    rules:
+      - alert: PayGuardPaymentSuccessDrop
+        # At least 20 finished payments in the hour, so a quiet night doesn't page anyone
+        expr: >
+          (
+            sum(increase(payguard_payments_total{mode="live", status="succeeded"}[1h]))
+              / sum(increase(payguard_payments_total{mode="live", status=~"succeeded|failed"}[1h]))
+          ) < 0.8
+          and sum(increase(payguard_payments_total{mode="live", status=~"succeeded|failed"}[1h])) >= 20
+        for: 15m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Only {{ $value | humanizePercentage }} of live payments succeed (last hour)"
+          description: >-
+            Compare with Razorpay's status page, and the "Razorpay calls" panel: a gateway
+            problem shows there first. Analytics' decline reasons show what customers see.
+
+      - alert: PayGuardRazorpayErrors
+        expr: >
+          sum(rate(payguard_gateway_request_duration_seconds_count{outcome!="ok"}[5m]))
+            / sum(rate(payguard_gateway_request_duration_seconds_count[5m])) > 0.1
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "{{ $value | humanizePercentage }} of calls to Razorpay fail"
+          description: >-
+            outcome="unavailable" means no answer (network, timeout); "error" means Razorpay
+            refused. Payments park as processing and the reconciler finishes them later.
+
+  - name: payguard-risk
+    rules:
+      - alert: PayGuardRiskSlow
+        # The engine's budget: it sits on every checkout
+        expr: >
+          histogram_quantile(0.95, sum by (le) (rate(payguard_risk_decision_duration_seconds_bucket[5m]))) > 0.05
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Risk decisions take {{ $value | humanizeDuration }} at p95 (budget 50 ms)"
+          description: Usually Redis (velocity counters). Exemplars open a slow decision's trace.
+
+      - alert: PayGuardRiskDegraded
+        expr: >
+          sum(rate(payguard_risk_decisions_total{degraded="true"}[5m]))
+            / sum(rate(payguard_risk_decisions_total[5m])) > 0.05
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "{{ $value | humanizePercentage }} of risk decisions are made without velocity data"
+          description: >-
+            Redis isn't answering in time. Payments go to review instead of being decided
+            (RISK_FAIL_MODE), so the review queue will grow.
+
+      - alert: PayGuardReviewBacklog
+        expr: payguard_risk_reviews_open > 50
+        for: 30m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $value }} payments are waiting for an analyst"
+          description: Held payments wait for a person; customers are waiting too.
+
+  - name: payguard-webhooks
+    rules:
+      - alert: PayGuardWebhookLag
+        expr: >
+          histogram_quantile(0.95, sum by (le) (rate(payguard_webhook_delivery_lag_seconds_bucket[10m]))) > 60
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Merchants get webhooks {{ $value | humanizeDuration }} after the event (p95)"
+          description: >-
+            Retries count, so one slow merchant can move this; the queue and outbox panels
+            say whether it's us (backlog) or them (retries).
+
+      - alert: PayGuardOutboxStuck
+        # The dispatcher polls every second: an event waiting minutes means it isn't running
+        expr: payguard_outbox_oldest_pending_seconds > 120
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "A payment event has waited {{ $value | humanizeDuration }} to be dispatched"
+          description: >-
+            No instance is dispatching (WEBHOOK_DISPATCH_INTERVAL_MS=0 everywhere?), or it's
+            failing: look for "Webhook dispatch pass failed" in the logs.
+
+      - alert: PayGuardWebhookQueueBacklog
+        expr: payguard_webhook_queue_jobs{state="waiting"} > 1000
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $value }} webhook deliveries are waiting for a worker"
+          description: Workers can't keep up; raise WEBHOOK_CONCURRENCY or run more instances.
+
+      - alert: PayGuardWebhookDeadLetters
+        expr: sum(increase(payguard_webhook_deliveries_total{outcome="dead"}[1h])) > 10
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $value }} webhook deliveries gave up in the last hour"
+          description: >-
+            After every retry. Usually one merchant's endpoint is down; they can replay
+            from the dead-letter queue once it's back.
+
+  - name: payguard-money
+    rules:
+      - alert: PayGuardReconciliationFailed
+        expr: increase(payguard_reconciliation_runs_total{outcome="failed"}[1d]) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: Last night's reconciliation with Razorpay failed
+          description: Its run (GET /v1/reconciliation/runs) has the error; it's safe to re-run.
+
+      - alert: PayGuardUnresolvedMismatches
+        expr: payguard_reconciliation_open_mismatches > 0
+        for: 2d
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $value }} differences with Razorpay have been open for two days"
+          description: Someone needs to look at each and resolve it with a note.
+
+      - alert: PayGuardAiSpend
+        # The analyst's model: a cap on surprises, not on normal use
+        expr: increase(payguard_ai_cost_usd_total[1d]) > 5
+        labels:
+          severity: warning
+        annotations:
+          summary: 'The AI analyst cost about ${{ $value | printf "%.2f" }} in the last day'
+          description: Summaries are cached per case; a jump means many new cases, or a loop.
