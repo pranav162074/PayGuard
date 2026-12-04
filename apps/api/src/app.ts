@@ -12,6 +12,8 @@ import type { Logger } from "./logger.js";
 import type { Fetch } from "./gateway/razorpay.js";
 import { errorHandler, notFound } from "./middleware/errors.js";
 import { requestId } from "./middleware/requestId.js";
+import { appMetrics } from "./observability/appMetrics.js";
+import { observeRequests } from "./observability/http.js";
 import { ensureIndexes, registerModels, type Models } from "./models/index.js";
 import { createGateways } from "./payments/checkout.js";
 import { RateLimiter } from "./ratelimit.js";
@@ -23,6 +25,7 @@ import type { RouteDeps } from "./routes/deps.js";
 import { healthRouter } from "./routes/health.js";
 import { ledgerRouter } from "./routes/ledger.js";
 import { meRouter } from "./routes/me.js";
+import { metricsRouter } from "./routes/metrics.js";
 import { paymentsRouter } from "./routes/payments.js";
 import { teamRouter } from "./routes/team.js";
 import { reconciliationRouter } from "./routes/reconciliation.js";
@@ -101,6 +104,8 @@ export function createApp({
     ai: ai ?? createAi(config),
   };
 
+  // First: everything after runs inside the request's span
+  app.use(observeRequests);
   app.use(requestId);
   app.use(
     pinoHttp({
@@ -132,6 +137,7 @@ export function createApp({
     ),
   );
 
+  app.use(metricsRouter(config, appMetrics(models, webhookQueue)));
   app.use(authRouter(deps));
   app.use(meRouter(deps));
   app.use(teamRouter(deps));

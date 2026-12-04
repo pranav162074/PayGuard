@@ -529,6 +529,87 @@ Property-based tests (fast-check) post random sequences of captures, settlements
 
 Entries are posted by the payment flows (next branches), not through the public API.
 
+## Observability
+
+Traces, metrics, dashboards and alerts, all in the repository ([`observability/`](observability/), [`apps/api/src/observability/`](apps/api/src/observability/tracing.ts)).
+
+**One trace per payment, across the queue.** OpenTelemetry follows a payment from the API request to the merchant's webhook, though the delivery happens later, in another loop and through BullMQ:
+
+1. The request's trace context is saved on the payment event, in the same transaction as the change (the outbox).
+2. The dispatcher continues that context when it fans the event out.
+3. BullMQ carries it inside each job ([`bullmq-otel`](https://github.com/taskforcesh/bullmq-otel)).
+4. The worker's span joins the same trace.
+
+Recorded from the API in Jaeger, in the sandbox this was built in:
+
+```
+POST /v1/payment_intents/:id/test_actions      8.6 ms
+  webhook.dispatch                              9.1 ms
+    addBulk webhook-deliveries                  1.6 ms
+      process webhook-deliveries               21.7 ms   (the worker)
+        webhook.deliver                        19.2 ms   POST to the merchant: 200
+        complete webhook-deliveries             2.3 ms
+```
+
+The risk check (`risk.assess`), Razorpay calls (`razorpay POST /orders/:id/...`) and the AI analyst's model calls (`ai.generate`, with token counts) are spans too. Every log line written inside a span carries its `trace_id`. A caller's W3C `traceparent` is continued. Merchants aren't sent ours.
+
+**Metrics** at `/metrics` (Prometheus, OpenMetrics):
+
+|           |                                                                                                                                                                                                                                                      |
+| --------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| API       | `payguard_http_request_duration_seconds` by method, **route template** (`/v1/payment_intents/:id`, never an id) and status class. Latency samples carry the **trace id as an exemplar**: a dot on a Grafana latency graph opens that request's trace |
+| Payments  | `payguard_payments_total` by mode and status, counted after the transaction commits (a retried transaction would count twice inside it)                                                                                                              |
+| Razorpay  | `payguard_gateway_request_duration_seconds` by operation and outcome (`ok`, `error`: Razorpay refused, `unavailable`: no answer)                                                                                                                     |
+| Fraud     | `payguard_risk_decision_duration_seconds` (with exemplars), `payguard_risk_decisions_total` by decision and whether velocity data was missing, `payguard_risk_reviews_open`                                                                          |
+| Webhooks  | `payguard_webhook_delivery_lag_seconds`: **event to the merchant having it**, retries included. Also attempts by outcome, merchants' response times, the BullMQ queue by state, and the outbox: events not yet dispatched and the age of the oldest  |
+| Money, AI | Reconciliation runs and open mismatches; the AI analyst's calls and estimated spend; when the analytics change stream last recomputed                                                                                                                |
+| Process   | Node's event-loop lag, memory, GC (`payguard_nodejs_*`, `payguard_process_*`)                                                                                                                                                                        |
+
+Labels come from small fixed sets, so the number of series stays bounded. The backlog gauges are read from MongoDB and BullMQ when Prometheus scrapes. `METRICS_TOKEN` protects the endpoint. Without one it's open in development and off in production: it names routes, queue sizes and spend.
+
+**Alerts** ([`alerts.yml`](observability/prometheus/alerts.yml), 15 rules). Each says where to look first:
+
+- **Critical, page someone:**
+  - the API is down;
+  - over 2% server errors;
+  - live payment success under 80% over an hour (with at least 20 payments, so a quiet night pages nobody);
+  - over 10% of Razorpay calls failing;
+  - over 5% of risk decisions made without velocity data;
+  - an event waiting over 2 minutes to be dispatched.
+- **Warning:**
+  - API p95 latency over 500 ms;
+  - risk p95 over its 50 ms budget;
+  - webhook lag p95 over a minute;
+  - over 1,000 deliveries waiting;
+  - over 10 deliveries given up in an hour;
+  - over 50 payments waiting for review;
+  - a failed reconciliation;
+  - mismatches open for two days;
+  - over $5 a day of AI spend.
+
+**The Grafana dashboard** ([`payguard.json`](observability/grafana/dashboards/payguard.json)) has an overview row, then one row each for the API, payments and Razorpay, fraud, webhooks, money and AI, and the process.
+
+**Checked:**
+
+- **Tests** ([`observability.test.ts`](apps/api/tests/observability.test.ts)):
+  - the trace runs unbroken from the request through the dispatcher and the queue to the delivery. Removing the worker's trace propagation makes it fail;
+  - routes are labelled by template;
+  - exemplars carry trace ids;
+  - the token rules work;
+  - every metric the 15 alerts and 29 panels use exists, so a typo'd alert can't sit there never firing.
+- **CI** runs `promtool check config`.
+- **Run here against the real stack:** Prometheus scraped the API with all 15 rules loaded and healthy. Jaeger received the trace above. Grafana ran all of the dashboard's queries without an error.
+
+**Locally:**
+
+```bash
+docker compose --profile observability up -d     # Prometheus :9091, Grafana :3003, Jaeger :16687
+# in apps/api/.env: OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4319
+npm run dev -w apps/api
+```
+
+Then open Grafana at http://localhost:3003. The ports differ from OpsPilot's, so both can run at once.
+
 ## Checks
 
 The same checks CI runs on every pull request:

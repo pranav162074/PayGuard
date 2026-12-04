@@ -18,6 +18,13 @@ import { fetch, type Agent } from "undici";
 import type { Config } from "../config.js";
 import type { Logger } from "../logger.js";
 import type { Models } from "../models/index.js";
+import {
+  webhookAttemptDuration,
+  webhookDeliveries,
+  webhookLag,
+  observeWithTrace,
+} from "../observability/metrics.js";
+import { contextFrom, SpanKind, withSpan } from "../observability/tracing.js";
 import type { PaymentEvent } from "../payments/models.js";
 import { SecretBox, SIGNATURE_HEADER, signatureHeader } from "./signing.js";
 import { checkLiteralHost, UnsafeUrlError } from "./ssrf.js";
@@ -93,43 +100,53 @@ export async function dispatchEvents(
       { sort: { createdAt: 1, _id: 1 }, returnDocument: "after" },
     ).lean<PaymentEvent>();
     if (!event) break;
-    const endpoints = await models.WebhookEndpoint.find({
-      merchantId: event.merchantId,
-      mode: event.mode,
-      status: "enabled",
-      // Endpoints get the events that happen after they're added, not the history
-      createdAt: { $lte: event.createdAt },
-      enabledEvents: { $in: [event.type, "*"] },
-    }).lean<WebhookEndpoint[]>();
-    if (endpoints.length > 0) {
-      try {
-        await models.WebhookDelivery.insertMany(
-          endpoints.map((endpoint) => ({
-            merchantId: event.merchantId,
-            mode: event.mode,
-            endpointId: endpoint._id,
+    // Continues the trace of the request that made the change: the queue carries it on to
+    // the worker, so one trace shows the API call, the fan-out and each delivery
+    await withSpan(
+      "webhook.dispatch",
+      { "payguard.event_id": event._id, "payguard.event_type": event.type },
+      async (span) => {
+        const endpoints = await models.WebhookEndpoint.find({
+          merchantId: event.merchantId,
+          mode: event.mode,
+          status: "enabled",
+          // Endpoints get the events that happen after they're added, not the history
+          createdAt: { $lte: event.createdAt },
+          enabledEvents: { $in: [event.type, "*"] },
+        }).lean<WebhookEndpoint[]>();
+        if (endpoints.length > 0) {
+          try {
+            await models.WebhookDelivery.insertMany(
+              endpoints.map((endpoint) => ({
+                merchantId: event.merchantId,
+                mode: event.mode,
+                endpointId: endpoint._id,
+                eventId: event._id,
+                eventType: event.type,
+              })),
+              { ordered: false },
+            );
+          } catch (err) {
+            // A previous, crashed run of this event made some of them already
+            if ((err as { code?: number }).code !== 11000) throw err;
+          }
+          const deliveries = await models.WebhookDelivery.find({
             eventId: event._id,
-            eventType: event.type,
-          })),
-          { ordered: false },
-        );
-      } catch (err) {
-        // A previous, crashed run of this event made some of them already
-        if ((err as { code?: number }).code !== 11000) throw err;
-      }
-      const deliveries = await models.WebhookDelivery.find({
-        eventId: event._id,
-        status: "pending",
-        attemptCount: 0,
-      }).lean<WebhookDelivery[]>();
-      await queue.addBulk(
-        deliveries.map((d) => ({
-          name: "deliver",
-          data: { deliveryId: d._id },
-          opts: jobOptions(config, d._id),
-        })),
-      );
-    }
+            status: "pending",
+            attemptCount: 0,
+          }).lean<WebhookDelivery[]>();
+          await queue.addBulk(
+            deliveries.map((d) => ({
+              name: "deliver",
+              data: { deliveryId: d._id },
+              opts: jobOptions(config, d._id),
+            })),
+          );
+        }
+        span.setAttribute("payguard.endpoints", endpoints.length);
+      },
+      { kind: SpanKind.PRODUCER, parent: contextFrom(event.traceparent) },
+    );
     await models.PaymentEvent.updateOne({ _id: event._id }, { $set: { deliveredAt: now } });
     dispatched++;
   }
@@ -180,7 +197,28 @@ function isUnsafe(err: unknown): boolean {
 export async function attemptDelivery(
   deps: WebhookDeps,
   deliveryId: string,
+  options: { final: boolean; attemptsMade: number },
+): Promise<AttemptResult> {
+  return withSpan(
+    "webhook.deliver",
+    { "payguard.delivery_id": deliveryId, "payguard.attempt": options.attemptsMade + 1 },
+    async (span) => {
+      const result = await attemptOnce(deps, deliveryId, options, (attrs) => {
+        span.setAttributes(attrs);
+      });
+      span.setAttribute("payguard.outcome", result.outcome);
+      webhookDeliveries.inc({ outcome: result.outcome });
+      return result;
+    },
+    { kind: SpanKind.CLIENT },
+  );
+}
+
+async function attemptOnce(
+  deps: WebhookDeps,
+  deliveryId: string,
   { final, attemptsMade }: { final: boolean; attemptsMade: number },
+  annotate: (attributes: Record<string, string | number>) => void,
 ): Promise<AttemptResult> {
   const { models, config, logger } = deps;
   const delivery = await models.WebhookDelivery.findById(deliveryId).lean<WebhookDelivery>();
@@ -269,13 +307,20 @@ export async function attemptDelivery(
     error = errorText(err);
     unsafe = isUnsafe(err);
   }
+  const elapsedMs = performance.now() - started;
   const attempt = {
     at: now,
     statusCode,
-    durationMs: Math.round(performance.now() - started),
+    durationMs: Math.round(elapsedMs),
     error,
     responseBody,
   };
+  webhookAttemptDuration.observe(elapsedMs / 1000);
+  annotate({
+    "server.address": new URL(endpoint.url).hostname,
+    ...(statusCode === null ? {} : { "http.response.status_code": statusCode }),
+    ...(error === null ? {} : { "error.type": error }),
+  });
 
   if (error === null) {
     await record("succeeded", attempt, {
@@ -283,6 +328,14 @@ export async function attemptDelivery(
       lastAttemptAt: now,
       nextAttemptAt: null,
     });
+    // From the event to the merchant having it. A manual replay's lag is the merchant's
+    // choice, not ours, so it isn't counted
+    if (delivery.replays === 0) {
+      const event = await models.PaymentEvent.findById(delivery.eventId)
+        .select({ createdAt: 1 })
+        .lean<{ createdAt: Date }>();
+      if (event) observeWithTrace(webhookLag, (Date.now() - event.createdAt.getTime()) / 1000);
+    }
     return { outcome: "succeeded" };
   }
   // A URL that now resolves to a private address won't fix itself by waiting

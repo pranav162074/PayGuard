@@ -15,6 +15,7 @@
  */
 import type { ChangeStream, ChangeStreamDocument, Document, ResumeToken } from "mongodb";
 import type { Connection } from "mongoose";
+import { analyticsFlush } from "../observability/metrics.js";
 
 import type { Logger } from "../logger.js";
 import type { KeyMode, Models } from "../models/index.js";
@@ -124,6 +125,7 @@ export function startDailyTotals(options: DailyTotalsOptions): DailyTotalsStream
     dirty.clear();
     try {
       const n = await recompute(models, keys, timezone);
+      analyticsFlush.setToCurrentTime();
       token = upTo;
       await saveToken();
       logger.debug({ days: n }, "Daily totals recomputed");

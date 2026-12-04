@@ -7,6 +7,8 @@
  * JSON is input from outside, like a request body.
  */
 import type { z } from "zod";
+import { aiCost, aiRequests } from "../observability/metrics.js";
+import { SpanKind, withSpan } from "../observability/tracing.js";
 
 import type { Config } from "../config.js";
 import { ApiError } from "../errors.js";
@@ -66,7 +68,30 @@ export class GeminiClient implements AiClient {
     this.model = config.model;
   }
 
-  async json<T>(request: JsonRequest<T>): Promise<JsonResponse<T>> {
+  json<T>(request: JsonRequest<T>): Promise<JsonResponse<T>> {
+    return withSpan(
+      "ai.generate",
+      { "gen_ai.system": "gemini", "gen_ai.request.model": this.model },
+      async (span) => {
+        try {
+          const result = await this.call(request);
+          span.setAttributes({
+            "gen_ai.usage.input_tokens": result.usage.inputTokens,
+            "gen_ai.usage.output_tokens": result.usage.outputTokens,
+          });
+          aiRequests.inc({ outcome: "ok" });
+          aiCost.inc(result.usage.costUsd);
+          return result;
+        } catch (err) {
+          aiRequests.inc({ outcome: "unavailable" });
+          throw err;
+        }
+      },
+      { kind: SpanKind.CLIENT },
+    );
+  }
+
+  private async call<T>(request: JsonRequest<T>): Promise<JsonResponse<T>> {
     const url = `${this.config.apiUrl}/v1beta/models/${encodeURIComponent(this.model)}:generateContent`;
     let res: Response;
     try {

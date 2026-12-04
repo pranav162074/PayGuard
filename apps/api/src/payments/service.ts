@@ -4,6 +4,8 @@ import { ApiError } from "../errors.js";
 import { feeFor } from "../ledger/money.js";
 import { ensureAccounts, postEntry } from "../ledger/service.js";
 import { captureLines } from "../ledger/templates.js";
+import { payments as paymentsMetric } from "../observability/metrics.js";
+import { currentTraceparent } from "../observability/tracing.js";
 import type { Models } from "../models/index.js";
 import type { PaymentIntent } from "./models.js";
 import { intentObject } from "./serialize.js";
@@ -19,6 +21,12 @@ function invalidState(intent: Pick<PaymentIntent, "status">, to: PaymentStatus):
   );
 }
 
+/** Counted after the transaction commits: a retried transaction would count twice inside it */
+function counted(intent: Pick<PaymentIntent, "mode" | "status">): void {
+  const status = intent.status === "requires_payment" ? "created" : intent.status;
+  paymentsMetric.inc({ mode: intent.mode, status });
+}
+
 async function recordEvent(
   models: Models,
   session: ClientSession,
@@ -32,6 +40,8 @@ async function recordEvent(
         mode: intent.mode,
         type,
         paymentIntentId: intent._id,
+        // The request's trace, so the webhook delivery later joins the same trace
+        traceparent: currentTraceparent(),
         data: {
           status: intent.status,
           amount: intent.amount,
@@ -99,6 +109,7 @@ export async function createIntent(
     await recordEvent(deps.models, session, created, "payment_intent.created");
   });
   if (!created) throw new Error("Payment intent not created");
+  counted(created);
   return created;
 }
 
@@ -110,6 +121,7 @@ export async function cancelIntent(deps: PaymentDeps, intentId: string): Promise
     });
     await recordEvent(deps.models, session, result, "payment_intent.canceled");
   });
+  counted(result as PaymentIntent);
   return result as PaymentIntent;
 }
 
@@ -127,6 +139,7 @@ export async function markProcessing(
     result = await transition(deps.models, session, intentId, "processing", set);
     await recordEvent(deps.models, session, result, "payment_intent.processing");
   });
+  counted(result as PaymentIntent);
   return result as PaymentIntent;
 }
 
@@ -140,6 +153,7 @@ export async function failIntent(
     result = await transition(deps.models, session, intentId, "failed", { failureReason: reason });
     await recordEvent(deps.models, session, result, "payment_intent.payment_failed");
   });
+  counted(result as PaymentIntent);
   return result as PaymentIntent;
 }
 
@@ -196,5 +210,6 @@ export async function succeedIntent(
     result = linked;
     await recordEvent(deps.models, session, result, "payment_intent.succeeded");
   });
+  counted(result as PaymentIntent);
   return result as PaymentIntent;
 }

@@ -18,6 +18,8 @@
  */
 import { performance } from "node:perf_hooks";
 import { BlockList, isIP } from "node:net";
+import { observeWithTrace, riskDecisions, riskDuration } from "../observability/metrics.js";
+import { withSpan } from "../observability/tracing.js";
 
 import type { Redis } from "ioredis";
 
@@ -147,6 +149,24 @@ export async function assessPayment(
   context: RiskContext,
   now = new Date(),
 ): Promise<Assessment> {
+  return withSpan("risk.assess", { "payguard.payment_intent_id": intent._id }, async (span) => {
+    const result = await decide(deps, intent, context, now);
+    span.setAttributes({
+      "payguard.risk.decision": result.decision,
+      "payguard.risk.degraded": result.degraded,
+      "payguard.risk.rules": result.reasons.map((r) => r.rule).join(","),
+    });
+    riskDecisions.inc({ decision: result.decision, degraded: String(result.degraded) });
+    return result;
+  });
+}
+
+async function decide(
+  deps: RiskDeps,
+  intent: PaymentIntent,
+  context: RiskContext,
+  now: Date,
+): Promise<Assessment> {
   const started = performance.now();
   const { models, config } = deps;
   const merchantId = intent.merchantId.toString();
@@ -241,6 +261,8 @@ export async function assessPayment(
     decision = stricter(decision, config.risk.failMode);
   }
   const latencyMs = Math.round((performance.now() - started) * 100) / 100;
+  // The decision itself; saving it below isn't on the clock (it's the same either way)
+  observeWithTrace(riskDuration, latencyMs / 1000);
 
   const saved = await models.RiskDecision.create({
     merchantId: intent.merchantId,

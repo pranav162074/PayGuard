@@ -1,5 +1,12 @@
-# Local MongoDB and Redis for development and tests.
-# Host ports 27018 and 6381 avoid clashing with other local MongoDB/Redis installs.
+# Local infrastructure for development and tests. The API itself runs on your machine
+# (npm run dev), so code changes reload without rebuilding images.
+#
+#   docker compose up -d --wait                  MongoDB and Redis
+#   docker compose --profile observability up -d ...plus Prometheus, Grafana and Jaeger
+#                                                watching the API (README "Observability")
+#
+# Host ports 27018 and 6381 avoid clashing with other local MongoDB/Redis installs; the
+# observability ports (9091, 3003, 16687, 4319) with OpsPilot's, so both can run at once.
 services:
   mongo:
     image: mongo:8.0
@@ -38,5 +45,55 @@ services:
       timeout: 3s
       retries: 10
 
+  # ------------------------------------------------------------------------------------
+  # Observability: metrics (Prometheus), dashboards and alerts (Grafana), traces (Jaeger)
+  # ------------------------------------------------------------------------------------
+
+  prometheus:
+    image: prom/prometheus:v3.16.0
+    profiles: ["observability"]
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      # Keeps exemplars: the trace ids attached to latency samples
+      - --enable-feature=exemplar-storage
+    volumes:
+      - ./observability/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./observability/prometheus/alerts.yml:/etc/prometheus/alerts.yml:ro
+      - prometheus-data:/prometheus
+    # Scrapes the API on your machine (built in on Docker Desktop)
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    ports:
+      - "127.0.0.1:9091:9090"
+
+  jaeger:
+    # Jaeger v2: built on the OpenTelemetry Collector, takes OTLP directly. Keeps traces in
+    # memory, so they're gone when it restarts (fine for development)
+    image: jaegertracing/jaeger:2.23.0
+    profiles: ["observability"]
+    ports:
+      - "127.0.0.1:16687:16686" # the UI
+      - "127.0.0.1:4319:4318" # OTLP over HTTP: OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4319
+
+  grafana:
+    image: grafana/grafana:13.2.4
+    profiles: ["observability"]
+    environment:
+      # Local only: anyone reaching localhost:3003 is an admin
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Admin
+      GF_AUTH_DISABLE_LOGIN_FORM: "true"
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/payguard.json
+    volumes:
+      - ./observability/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./observability/grafana/dashboards:/var/lib/grafana/dashboards:ro
+    ports:
+      - "127.0.0.1:3003:3000"
+    depends_on:
+      - prometheus
+      - jaeger
+
 volumes:
   mongo-data:
+  prometheus-data:

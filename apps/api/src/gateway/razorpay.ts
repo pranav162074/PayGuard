@@ -1,4 +1,6 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
+import { gatewayRequests, timed } from "../observability/metrics.js";
+import { SpanKind, withSpan } from "../observability/tracing.js";
 
 import type { GatewayKeys } from "../config.js";
 
@@ -98,7 +100,35 @@ export class RazorpayClient {
     private readonly fetchImpl: Fetch = fetch,
   ) {}
 
-  private async call<T>(method: "GET" | "POST", path: string, body?: object): Promise<T> {
+  private call<T>(method: "GET" | "POST", path: string, body?: object): Promise<T> {
+    // /payments/pay_29QQoUBi66xm2f/capture → /payments/:id/capture: one series per operation
+    const operation = `${method} ${path.split("?")[0]?.replace(/\/[a-z]+_[A-Za-z0-9]+/g, "/:id")}`;
+    return withSpan(
+      `razorpay ${operation}`,
+      { "server.address": new URL(this.apiUrl).hostname, "http.request.method": method },
+      (span) =>
+        timed(
+          gatewayRequests,
+          ({ error }) => ({
+            operation,
+            outcome:
+              error === undefined
+                ? "ok"
+                : error instanceof GatewayError && error.status > 0
+                  ? "error"
+                  : "unavailable",
+          }),
+          async () => {
+            const result = await this.send<T>(method, path, body);
+            span.setAttribute("http.response.status_code", 200);
+            return result;
+          },
+        ),
+      { kind: SpanKind.CLIENT },
+    );
+  }
+
+  private async send<T>(method: "GET" | "POST", path: string, body?: object): Promise<T> {
     const auth = Buffer.from(`${this.keys.keyId}:${this.keys.keySecret}`).toString("base64");
     let res: Response;
     try {

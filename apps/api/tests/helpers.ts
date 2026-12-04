@@ -13,9 +13,16 @@ import {
   type JsonRequest,
   type JsonResponse,
 } from "../src/ai/client.js";
+import { InMemorySpanExporter } from "@opentelemetry/sdk-trace";
+
 import { createLogger, type Logger } from "../src/logger.js";
+import { startTracing } from "../src/observability/tracing.js";
 import { createRedis } from "../src/redis.js";
 import type { Lookup } from "../src/webhooks/ssrf.js";
+
+/** Every span the tests make, kept in memory (nothing is exported anywhere) */
+export const spans = new InMemorySpanExporter();
+startTracing({ serviceName: "payguard-test", sampleRatio: 1, otlpEndpoint: null, exporter: spans });
 
 /**
  * Tests use their own database (payguard_test) and Redis database 15, on the same servers as

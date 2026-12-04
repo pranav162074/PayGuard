@@ -1,4 +1,5 @@
 import { Queue, Worker, type Job, type JobsOptions } from "bullmq";
+import { BullMQOtel } from "bullmq-otel";
 import { Redis } from "ioredis";
 
 import type { Config } from "../config.js";
@@ -11,9 +12,14 @@ function connection(config: Config): Redis {
   return new Redis(config.redisUrl, { maxRetriesPerRequest: null, lazyConnect: false });
 }
 
+/** Carries the trace context inside each job, so the worker's span joins the producer's trace */
+const telemetry = () => new BullMQOtel({ tracerName: "payguard" });
+
 export type DeliveryQueue = {
   add: (name: string, data: DeliveryJob, opts?: JobsOptions) => Promise<unknown>;
   addBulk: (jobs: { name: string; data: DeliveryJob; opts?: JobsOptions }[]) => Promise<unknown>;
+  /** Jobs by state, for the queue-depth gauge */
+  counts: () => Promise<Record<string, number>>;
   close: () => Promise<void>;
 };
 
@@ -24,10 +30,12 @@ export function createWebhookQueue(config: Config): DeliveryQueue {
     (queue ??= new Queue<DeliveryJob>(QUEUE_NAME, {
       connection: connection(config),
       prefix: "payguard",
+      telemetry: telemetry(),
     }));
   return {
     add: (name, data, opts) => get().add(name, data, opts),
     addBulk: (jobs) => get().addBulk(jobs),
+    counts: () => get().getJobCounts("waiting", "active", "delayed", "failed"),
     close: async () => {
       await queue?.close();
     },
@@ -56,6 +64,7 @@ export function startWebhookWorker(deps: WebhookDeps): Worker<DeliveryJob> {
     {
       connection: connection(deps.config),
       prefix: "payguard",
+      telemetry: telemetry(),
       concurrency: deps.config.webhooks.concurrency,
       settings: {
         backoffStrategy: (_attemptsMade, _type, err) =>

@@ -115,6 +115,9 @@ export const paymentEventSchema = new Schema(
     deliveredAt: { type: Date, default: null },
     // A dispatcher working on it; another may take over if this is old (it crashed)
     fanoutClaimedAt: { type: Date, default: null },
+    // The trace of the request that made the change (W3C traceparent), continued when the
+    // event is delivered, so one trace runs from the API call to the merchant's webhook
+    traceparent: { type: String, default: null },
   },
   { timestamps: { createdAt: true, updatedAt: false } },
 );
