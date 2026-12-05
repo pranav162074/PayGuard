@@ -2,16 +2,40 @@
 
 A payment gateway with built-in fraud detection: merchants create payments through an API, customers pay on a hosted checkout (Razorpay underneath), every rupee is recorded in a double-entry ledger, and every payment is risk-scored in real time.
 
-Work in progress: see [ROADMAP.md](ROADMAP.md) for every planned branch and where it stands.
+![A customer pays ₹60,000 on the hosted checkout; the payment is flagged as a large first payment, and the merchant reviews and approves it in the dashboard](docs/media/demo.gif)
+
+_The end-to-end test [`review.spec.ts`](e2e/tests/review.spec.ts), recorded: a customer pays on the checkout, the risk engine flags it, and the merchant approves it in the review queue._
+
+- **[Architecture and design decisions](docs/ARCHITECTURE.md):** diagrams of the system and a payment's path, and why it's built this way.
+- **[Security](docs/SECURITY.md):** the OWASP API Top 10, each mapped to its control and its test.
+- **[Load and query results](loadtest/RESULTS.md):** what k6 and `explain()` found, and what changed.
+- **[Roadmap](ROADMAP.md):** the 18 branches it was built in.
+
+## Results
+
+Measured, not estimated. Each links to how.
+
+|                                                                                      |                                                                                                                                                                                                                                |
+| ------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| [Sustained load](loadtest/RESULTS.md#capacity)                                       | **30 payments/s + 60 reads/s** (178 requests/s) with every k6 target met: p95 148 ms to pay, 62 ms to create; each payment fraud-checked, posted to the ledger and webhooked (3,602 of 3,602 delivered). On 2 shared CPU cores |
+| [Retry storm fixed](loadtest/RESULTS.md#a-storm-of-retried-transactions-and-the-fix) | At 20 payments/s on one merchant: p95 to pay **27–31 s → 53–116 ms**; aborted transactions **~6,000 per run → 0**                                                                                                              |
+| [Fraud check](loadtest/RESULTS.md#capacity)                                          | p95 **15 ms** under that load, inside its 50 ms budget                                                                                                                                                                         |
+| [Query tuning](loadtest/RESULTS.md#queries-explain)                                  | The returning-customer check read **200,000 payments per attempt → 3**, from a partial index the query couldn't use. Largest-first search: in-memory sort of 144k → index order                                                |
+| Tests                                                                                | 275 API tests (Vitest, against real MongoDB and Redis), checkout and dashboard tests, 4 Playwright end-to-end tests, Terraform tests against mock AWS and Atlas                                                                |
 
 ## Stack
 
-TypeScript on Node.js 22, Express 5, MongoDB 8 (replica set, for transactions) with Mongoose, Redis, Vitest, and React (the hosted checkout now, the dashboard later).
+TypeScript on Node.js 22+, Express 5, MongoDB 8 (replica set, for transactions) with Mongoose, Redis with BullMQ, React with Vite, Vitest, Playwright, k6. Deployed with Docker, Caddy, Terraform, AWS and MongoDB Atlas.
 
 ```
 apps/
-  api/        Express API
-  checkout/   hosted payment page (React + Vite)
+  api/          Express API, background workers
+  checkout/     hosted payment page (React)
+  dashboard/    review queue, search, analytics (React)
+e2e/            Playwright tests, with a Razorpay stub
+loadtest/       k6 scripts and results
+deploy/         the web image (Caddy), AWS (Terraform) and the machine's deploy script
+observability/  Prometheus, alerts, Grafana
 docker-compose.yml   MongoDB (single-node replica set) and Redis for development and tests
 ```
 
@@ -610,6 +634,64 @@ npm run dev -w apps/api
 
 Then open Grafana at http://localhost:3003. The ports differ from OpsPilot's, so both can run at once.
 
+## End-to-end tests
+
+[Playwright](e2e/) drives the built checkout and dashboard against a real API process, MongoDB and Redis:
+
+- a customer pays, and the merchant sees the payment succeed and the money in a balanced ledger;
+- the bank declines, and the customer pays on the second try;
+- a checkout link with the wrong secret shows nothing about the payment;
+- a large first payment is flagged, and the merchant claims and approves it in the dashboard (the recording above).
+
+Razorpay is a local stub ([`e2e/stub/razorpay.ts`](e2e/stub/razorpay.ts)): the API tests' fake Razorpay served over HTTP, plus a stand-in for Razorpay's payment window that signs results with the test key secret, as Razorpay does. CI never calls Razorpay.
+
+[`razorpay-live-test-mode.spec.ts`](e2e/tests/razorpay-live-test-mode.spec.ts) pays through **Razorpay's real checkout in test mode** instead. It runs only when you give it test keys, on your machine:
+
+```bash
+docker compose up -d --wait && npm run build
+# Windows: set RAZORPAY_E2E_KEY_ID=rzp_test_...  /  set RAZORPAY_E2E_KEY_SECRET=...
+npm run e2e
+```
+
+`RECORD=1 npm run e2e` keeps a video of every test (`e2e/test-results/`).
+
+## Deploying
+
+Everything to run PayGuard on AWS, from nothing, is in [`deploy/`](deploy/): free-tier sized, HTTPS by default, and deployed by CI on every merge.
+
+| Piece                                           | What                                                                                                                                                                                                                                                                                           |
+| ----------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| [Images](apps/api/Dockerfile)                   | Multi-stage builds. The API image has Node, production dependencies and compiled code only, and runs as a non-root user (74 MB compressed). The [web image](deploy/web/Dockerfile) is Caddy with the built dashboard and checkout, and no Node at all (23 MB)                                  |
+| [Caddy](deploy/web/Caddyfile)                   | HTTPS with Let's Encrypt certificates, renewed by itself. The dashboard on `https://<domain>`, the checkout on `https://pay.<domain>`, each with its own content security policy. `/metrics` isn't exposed                                                                                     |
+| [The machine](deploy/aws/instance/compose.yaml) | One EC2 instance (t3.micro) running the API, Redis and Caddy with docker compose. No SSH: Session Manager only. Containers can't reach the instance's credentials (IMDSv2, one hop)                                                                                                            |
+| [Terraform](deploy/aws/terraform/)              | VPC, instance, Elastic IP, ECR, a release bucket, Parameter Store, the GitHub deploy role, and **MongoDB Atlas M0** (free), reachable only from the machine's address. Secrets are generated as ephemeral values and written through write-only arguments, so **none is in Terraform's state** |
+| [Deploys](.github/workflows/deploy.yml)         | After CI passes on `main`: build, push to ECR, and run [`deploy.sh`](deploy/aws/instance/deploy.sh) on the machine through SSM. GitHub assumes a role through OIDC, so **no AWS keys are stored in GitHub**                                                                                    |
+| [`deploy.sh`](deploy/aws/instance/deploy.sh)    | Writes the environment from Parameter Store, starts the release, waits for health, then checks the API, dashboard and checkout over HTTPS. If that fails, **it puts the previous release back**                                                                                                |
+
+No domain needed: by default the site is `https://<elastic-ip>.sslip.io`, a free name that resolves to the address. With your own, set `domain` and point `<domain>` and `pay.<domain>` at the address.
+
+**Checked:** Terraform tests against mock AWS and Atlas check its security properties (ports, IMDS, encryption, Atlas access list, no secrets in state, who can deploy). [`deploy.test.sh`](deploy/aws/instance/deploy.test.sh) runs `deploy.sh` against stand-ins for AWS and Docker, including a failed release being rolled back. The production compose stack, with these images, was run here behind Caddy with HTTPS, and signed up a merchant through it. It hasn't been applied to a real AWS account from here.
+
+**Setting it up** (about 15 minutes; needs an AWS account, a free MongoDB Atlas account, Terraform 1.11+ and the AWS CLI):
+
+```bash
+cd deploy/aws/terraform
+cp terraform.tfvars.example terraform.tfvars        # your Atlas organization id
+# An Atlas service account (Organization → Access Manager → Service Accounts, role
+# Organization Project Creator), in your shell, never in a file:
+export MONGODB_ATLAS_CLIENT_ID=...  MONGODB_ATLAS_CLIENT_SECRET=...
+terraform init && terraform apply
+terraform output github_variables     # add each as a repository variable on GitHub
+```
+
+Then on GitHub, create an environment named `aws` (Settings → Environments), and run **Actions → Deploy → Run workflow**, or merge to `main`. `terraform output dashboard_url` is the site.
+
+- **Razorpay keys:** `deploy/aws/set-secret.sh RAZORPAY_TEST_KEY_ID`, then `RAZORPAY_TEST_KEY_SECRET` and `RAZORPAY_WEBHOOK_SECRET`. Each value is typed in, not passed as an argument. The next deploy uses them.
+- **Cost:** within the AWS free tier and Atlas's free M0, close to nothing. Without the free tier, about $0.45 a day (the instance, its disk and its public address). Set `budget_email` for a warning.
+- **Tear down:** `deploy/aws/teardown.sh` destroys everything, including the Atlas project, and checks nothing tagged with it is left.
+
+**Live mode** (real money) needs Razorpay to activate the account: KYC, and a public site with terms, privacy, refund and contact pages. Then set `RAZORPAY_LIVE_KEY_ID` and `RAZORPAY_LIVE_KEY_SECRET` the same way. PayGuard keeps test and live data and keys apart throughout. This repository doesn't take live payments.
+
 ## Checks
 
 The same checks CI runs on every pull request:
@@ -620,6 +702,14 @@ npm run lint
 npm run typecheck
 npm test
 npm run build
+npm run e2e              # after build; Playwright installs its browser once: npx playwright install chromium
 ```
 
-Tests use their own database (`payguard_test`) and Redis database 15, so they never touch development data.
+Tests use their own database (`payguard_test`) and Redis database 15; the end-to-end tests use `payguard_e2e` and Redis database 7. They never touch development data.
+
+CI also:
+
+- runs `npm audit` (runtime dependencies) and gitleaks (the whole git history);
+- builds both production images;
+- runs shellcheck, the deploy script's tests, and `terraform validate` and `test`;
+- runs `promtool check config`.

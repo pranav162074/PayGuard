@@ -142,4 +142,16 @@ describe("security headers", () => {
     expect(res.headers["strict-transport-security"]).toBeDefined();
     expect(res.headers["x-powered-by"]).toBeUndefined();
   });
+
+  it("lets nothing an API response holds run, load or be framed", async () => {
+    testApp = await startTestApp();
+
+    const res = await request(testApp.app).get("/v1/payment_intents");
+
+    expect(res.headers["content-security-policy"]).toBe(
+      "default-src 'none';frame-ancestors 'none'",
+    );
+    expect(res.headers["x-frame-options"]).toBe("SAMEORIGIN");
+    expect(res.headers["cache-control"]).toBe("no-store");
+  });
 });

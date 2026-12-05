@@ -5,3 +5,13 @@ coverage/
 *.log
 .DS_Store
 dump.rdb
+
+# Written on the server by deploy.sh; secrets
+deploy/aws/instance/app.env
+
+# Playwright
+e2e/test-results/
+e2e/playwright-report/
+
+# Terraform working files (deploy/aws/terraform/.gitignore has the rest)
+.terraform/

@@ -142,6 +142,24 @@ function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
   });
 }
 
+/**
+ * This customer's earlier successful payments to this merchant. $type repeats the index's
+ * partial filter: without it MongoDB can't tell the partial index covers the query, and read
+ * every payment instead (src/scripts/explain.ts: 200,000 documents for one answer, against 3).
+ * A test checks the plan.
+ */
+export function returningCustomerFilter(
+  intent: Pick<PaymentIntent, "_id" | "merchantId">,
+  email: string,
+) {
+  return {
+    merchantId: intent.merchantId,
+    "customer.email": { $eq: email, $type: "string" as const },
+    status: "succeeded" as const,
+    _id: { $ne: intent._id },
+  };
+}
+
 /** Decides on one payment attempt, saves the decision on the intent, and returns it. */
 export async function assessPayment(
   deps: RiskDeps,
@@ -198,12 +216,9 @@ async function decide(
     listHits(models, intent.merchantId, ip, deviceId, email, phone, now),
     merchantRules(models, merchantId),
     email
-      ? models.PaymentIntent.countDocuments({
-          merchantId: intent.merchantId,
-          "customer.email": intent.customer?.email,
-          status: "succeeded",
-          _id: { $ne: intent._id },
-        }).limit(HISTORY_CAP)
+      ? models.PaymentIntent.countDocuments(returningCustomerFilter(intent, email)).limit(
+          HISTORY_CAP,
+        )
       : Promise.resolve(0),
     servingModels(models, deps.logger),
   ]);

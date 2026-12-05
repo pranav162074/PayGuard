@@ -68,6 +68,13 @@ export const paymentIntentSchema = new Schema(
   { timestamps: true },
 );
 paymentIntentSchema.index({ merchantId: 1, mode: 1, createdAt: -1, _id: -1 });
+// Each index below was found with `npm run explain` (src/scripts/explain.ts), which shows the
+// reads before and after; loadtest/RESULTS.md has the numbers.
+// Listing by status (?status=failed): without it, a rare status means reading every payment
+// back to the twentieth match
+paymentIntentSchema.index({ merchantId: 1, mode: 1, status: 1, createdAt: -1, _id: -1 });
+// AI search's "largest first": sorted by the index, not in memory
+paymentIntentSchema.index({ merchantId: 1, mode: 1, amount: -1, createdAt: -1 });
 paymentIntentSchema.index(
   { merchantId: 1, mode: 1, receipt: 1 },
   { unique: true, partialFilterExpression: { receipt: { $type: "string" } } },
@@ -95,6 +102,11 @@ paymentIntentSchema.index(
 // The reconciler's query: unfinished payments that have a gateway order
 paymentIntentSchema.index(
   { status: 1, "gateway.checkedAt": 1 },
+  { partialFilterExpression: { "gateway.orderId": { $type: "string" } } },
+);
+// ...narrowed to the last day first: the status index alone read every failed payment ever
+paymentIntentSchema.index(
+  { createdAt: 1, status: 1 },
   { partialFilterExpression: { "gateway.orderId": { $type: "string" } } },
 );
 

@@ -24,6 +24,7 @@ import { createRefund, type RefundDeps } from "../payments/refunds.js";
 import { cancelIntent } from "../payments/service.js";
 import { newId } from "../payments/models.js";
 import type { RiskDecision, RiskReview } from "./models.js";
+import { runTransaction } from "../db.js";
 
 export const CLAIM_MS = 10 * 60_000;
 
@@ -251,7 +252,7 @@ export async function resolve(
   const { models } = deps;
   // Set inside the transaction's callback (a box, so TypeScript sees it can change)
   const box: { resolved: RiskReview | null } = { resolved: null };
-  await deps.mongo.transaction(async (session) => {
+  await runTransaction(deps.mongo, async (session) => {
     // Only the analyst holding a live claim can decide: a lease that ran out (and maybe
     // went to someone else) can't be resolved from a stale screen
     box.resolved = await models.RiskReview.findOneAndUpdate(

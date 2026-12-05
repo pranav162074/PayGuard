@@ -122,7 +122,21 @@ export function createApp({
         err || res.statusCode >= 500 ? "error" : res.statusCode >= 400 ? "warn" : "info",
     }),
   );
-  app.use(helmet());
+  // A JSON API: nothing it returns should run, load anything, or be framed. HSTS is helmet's
+  // default (a year); browsers ignore it over plain HTTP, so it's harmless in development.
+  app.use(
+    helmet({
+      contentSecurityPolicy: {
+        useDefaults: false,
+        directives: { defaultSrc: ["'none'"], frameAncestors: ["'none'"] },
+      },
+    }),
+  );
+  // Payments, keys and balances must not sit in a browser's or a proxy's cache
+  app.use("/v1", (_req, res, next) => {
+    res.setHeader("Cache-Control", "no-store");
+    next();
+  });
   // Only the dashboard's origins may call the API from a browser, with cookies
   app.use(cors({ origin: config.corsOrigins, credentials: true }));
   // Before the JSON parser: webhook signatures cover the raw bytes

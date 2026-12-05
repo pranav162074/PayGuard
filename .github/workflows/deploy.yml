@@ -1,0 +1,116 @@
+# Deploys every commit on main that passed CI to AWS (deploy/aws). Off until the AWS
+# environment exists: set it up with Terraform, then add the repository variables it prints
+# (README "Deploying"). Also runs by hand from the Actions tab.
+#
+# No AWS keys are stored in GitHub. The job asks GitHub for a signed token (OIDC) and trades
+# it for an hour of a role that can only push these images, upload a release bundle and run
+# the deploy script on the one machine. Only jobs in the "aws" environment can assume it.
+name: Deploy
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  id-token: write # the OIDC token
+  contents: read
+
+# One deploy at a time; a newer commit waits rather than racing the one running
+concurrency:
+  group: deploy-aws
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Build, push and deploy
+    # Only what CI passed on a push to main (not a pull request's run), or a manual run
+    if: >-
+      vars.AWS_DEPLOY_ROLE_ARN != '' && (github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push'))
+    runs-on: ubuntu-latest
+    environment:
+      name: aws
+    timeout-minutes: 30
+    env:
+      AWS_REGION: ${{ vars.AWS_REGION }}
+      # The commit CI tested, not whatever main is by now
+      TAG: ${{ github.event.workflow_run.head_sha || github.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+
+      - name: Assume the deploy role (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+          role-session-name: payguard-deploy-${{ github.run_id }}
+
+      - name: Log in to ECR
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build and push the images
+        env:
+          API_REPO: ${{ vars.PAYGUARD_API_REPO }}
+          WEB_REPO: ${{ vars.PAYGUARD_WEB_REPO }}
+        run: |
+          # Tagged with the commit: the repositories refuse to overwrite a tag, so a tag
+          # always means one build. A re-run of the same commit reuses what's there
+          for image in "$API_REPO:apps/api/Dockerfile" "$WEB_REPO:deploy/web/Dockerfile"; do
+            repo=${image%%:*}
+            dockerfile=${image#*:}
+            if aws ecr describe-images --repository-name "${repo##*/}" \
+                 --image-ids imageTag="$TAG" >/dev/null 2>&1; then
+              echo "$repo:$TAG already pushed"
+              continue
+            fi
+            docker buildx build --push --provenance=false -f "$dockerfile" -t "$repo:$TAG" \
+              --cache-from type=gha,scope="${repo##*/}" \
+              --cache-to type=gha,mode=max,scope="${repo##*/}" .
+          done
+
+      - name: Upload the release bundle
+        run: |
+          # What the machine needs: compose.yaml and deploy.sh
+          tar czf release.tgz deploy/aws/instance/compose.yaml deploy/aws/instance/deploy.sh
+          aws s3 cp release.tgz "s3://${{ vars.PAYGUARD_DEPLOY_BUCKET }}/releases/$TAG.tgz"
+
+      - name: Deploy on the machine
+        env:
+          INSTANCE: ${{ vars.PAYGUARD_INSTANCE_ID }}
+          BUCKET: ${{ vars.PAYGUARD_DEPLOY_BUCKET }}
+        run: |
+          bundle="s3://$BUCKET/releases/$TAG.tgz"
+          dir="/opt/payguard/releases/$TAG"
+          params=$(jq -nc --arg b "$bundle" --arg d "$dir" --arg t "$TAG" '{
+            executionTimeout: ["900"],
+            commands: [
+              "set -eu",
+              "rm -rf \($d) && mkdir -p \($d)",
+              "aws s3 cp \($b) /tmp/release-\($t).tgz",
+              "tar xzf /tmp/release-\($t).tgz -C \($d) && rm /tmp/release-\($t).tgz",
+              "bash \($d)/deploy/aws/instance/deploy.sh \($t)"
+            ]}')
+          id=$(aws ssm send-command --instance-ids "$INSTANCE" \
+            --document-name AWS-RunShellScript --comment "PayGuard ${TAG:0:12}" \
+            --parameters "$params" --query Command.CommandId --output text)
+          echo "SSM command $id"
+          # Follow it to the end, then show what it printed
+          status=Pending
+          for _ in $(seq 1 90); do
+            sleep 10
+            status=$(aws ssm get-command-invocation --command-id "$id" --instance-id "$INSTANCE" \
+              --query Status --output text 2>/dev/null || echo Pending)
+            case "$status" in Pending|InProgress|Delayed) continue ;; *) break ;; esac
+          done
+          aws ssm get-command-invocation --command-id "$id" --instance-id "$INSTANCE" \
+            --query '[StandardOutputContent, StandardErrorContent]' --output text || true
+          echo "Status: $status"
+          [ "$status" = Success ]

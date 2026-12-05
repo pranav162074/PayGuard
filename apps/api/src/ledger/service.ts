@@ -8,6 +8,7 @@ import { isDuplicateKey } from "../validation.js";
 import { CHART, normalSide, specFor } from "./chart.js";
 import type { LedgerAccount, LedgerEntry } from "./models.js";
 import { assertAmount, MoneyError, type Currency } from "./money.js";
+import { ledgerKey, runTransaction } from "../db.js";
 
 export type Direction = "debit" | "credit";
 
@@ -65,6 +66,36 @@ function fingerprint(input: EntryInput): string {
  * Makes sure the merchant has the full chart of accounts in this mode. Upserts, so concurrent
  * callers can't create duplicates (the unique index would refuse them anyway).
  */
+const known = new WeakMap<Models, Map<string, Promise<Map<string, LedgerAccount>>>>();
+
+/**
+ * The merchant's accounts for posting, created if needed: once per merchant and mode per
+ * process, not on every payment (ensureAccounts is a bulk upsert and a read, against the very
+ * documents every payment's transaction updates). Posting uses the accounts' ids and types,
+ * which never change; the balances in what this returns are stale, so it's for posting only.
+ */
+export function accountsFor(
+  models: Models,
+  merchantId: Types.ObjectId,
+  mode: KeyMode,
+  currency: Currency,
+): Promise<Map<string, LedgerAccount>> {
+  let cache = known.get(models);
+  if (!cache) {
+    cache = new Map();
+    known.set(models, cache);
+  }
+  const key = `${merchantId.toString()}:${mode}:${currency}`;
+  let accounts = cache.get(key);
+  if (!accounts) {
+    accounts = ensureAccounts(models, merchantId, mode, currency);
+    cache.set(key, accounts);
+    // A failure isn't remembered: the next payment tries again
+    accounts.catch(() => cache.delete(key));
+  }
+  return accounts;
+}
+
 export async function ensureAccounts(
   models: Models,
   merchantId: Types.ObjectId,
@@ -125,6 +156,8 @@ export async function postEntry(
     reversalOf?: Types.ObjectId;
     /** Post inside the caller's transaction, so the entry commits or aborts with its other writes. */
     session?: ClientSession;
+    /** The entry's id, chosen by the caller (to point at it from its own documents first) */
+    entryId?: Types.ObjectId;
   } = {},
 ): Promise<PostResult> {
   validateEntry(input);
@@ -148,14 +181,14 @@ export async function postEntry(
   const earlier = await replay();
   if (earlier) return earlier;
 
-  const accounts = await ensureAccounts(models, merchantId, input.mode, input.currency);
+  const accounts = await accountsFor(models, merchantId, input.mode, input.currency);
   // One currency (INR) for now. Multiple currencies would mean one set of accounts per
   // currency, since an entry can only balance within a single currency.
 
-  const entryId = new Types.ObjectId();
+  const entryId = extra.entryId ?? new Types.ObjectId();
   const postedAt = new Date();
-  const write = async (session: ClientSession) => {
-    await models.LedgerEntry.create(
+  const write = async (session: ClientSession): Promise<LedgerEntry> => {
+    const [created] = await models.LedgerEntry.create(
       [
         {
           _id: entryId,
@@ -178,19 +211,19 @@ export async function postEntry(
       ],
       { session },
     );
+    // The balances last: every payment of this merchant updates these same documents, so the
+    // transaction's own documents go first
     await applyLines(models, session, accounts, input.lines, entryId, merchantId, postedAt);
+    if (!created) throw new Error("Entry missing right after posting");
+    return created.toObject();
   };
   if (extra.session) {
-    // The caller owns the transaction: its retry logic handles conflicts and duplicates
-    await write(extra.session);
-    const entry = await models.LedgerEntry.findById(entryId)
-      .session(extra.session)
-      .lean<LedgerEntry>();
-    if (!entry) throw new Error("Entry missing right after posting");
-    return { entry, created: true };
+    // The caller owns the transaction: its retry logic handles conflicts and duplicates, and
+    // it runs with serializeOn: ledgerKey(...) like the one below
+    return { entry: await write(extra.session), created: true };
   }
   try {
-    await mongo.transaction(write);
+    await runTransaction(mongo, write, { serializeOn: ledgerKey(merchantId, input.mode) });
   } catch (err) {
     // Two posts with the same key raced: the loser's transaction aborted on the unique index
     if (isDuplicateKey(err)) {

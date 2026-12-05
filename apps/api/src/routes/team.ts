@@ -8,6 +8,7 @@ import type { Models, Role } from "../models/index.js";
 import { isDuplicateKey, parse } from "../validation.js";
 import type { RouteDeps } from "./deps.js";
 import { changeRoleBody, inviteBody } from "./schemas.js";
+import { runTransaction } from "../db.js";
 
 const INVITATION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 
@@ -137,7 +138,7 @@ export function teamRouter(deps: RouteDeps): Router {
     const { role } = parse(changeRoleBody, req.body);
 
     let updatedRole: Role | undefined;
-    await mongo.transaction(async (session) => {
+    await runTransaction(mongo, async (session) => {
       const membership = await models.Membership.findOne({ merchantId, userId: memberId }, null, {
         session,
       });
@@ -158,7 +159,7 @@ export function teamRouter(deps: RouteDeps): Router {
     const { merchantId } = userOf(req);
     const memberId = objectIdParam(req.params.userId, "Member");
 
-    await mongo.transaction(async (session) => {
+    await runTransaction(mongo, async (session) => {
       const membership = await models.Membership.findOne({ merchantId, userId: memberId }, null, {
         session,
       });

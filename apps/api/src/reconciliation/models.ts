@@ -102,6 +102,8 @@ export const reconMismatchSchema = new Schema(
 reconMismatchSchema.index({ mode: 1, type: 1, entityId: 1 }, { unique: true });
 reconMismatchSchema.index({ merchantId: 1, status: 1, createdAt: -1 });
 reconMismatchSchema.index({ runId: 1 });
+// The open ones across all merchants (the metrics gauge)
+reconMismatchSchema.index({ status: 1 }, { partialFilterExpression: { status: "open" } });
 
 const settlementShare = new Schema(
   {

@@ -240,6 +240,8 @@ riskReviewSchema.index({ decisionId: 1 }, { unique: true });
 // The queue: open cases, highest priority first, then oldest
 riskReviewSchema.index({ merchantId: 1, mode: 1, status: 1, priority: -1, createdAt: 1 });
 riskReviewSchema.index({ merchantId: 1, email: 1, createdAt: -1 });
+// The open cases across all merchants (the metrics gauge): a small index of just those
+riskReviewSchema.index({ status: 1 }, { partialFilterExpression: { status: "open" } });
 
 export type RiskModel = InferSchemaType<typeof riskModelSchema>;
 export type RiskReview = InferSchemaType<typeof riskReviewSchema> & { _id: string };
