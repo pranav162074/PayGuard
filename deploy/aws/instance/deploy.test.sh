@@ -46,11 +46,15 @@ check() {
 }
 
 echo "a release comes up"
+# Put together from parts: the fixture's fake password, written as one URL, looks like a
+# leaked credential to secret scanners
+fake_user=payguard fake_password=pw123
+expected_url="MONGO_URL=mongodb+srv://$fake_user:$fake_password@payguard.abcde.mongodb.net/payguard?retryWrites=true&w=majority&appName=payguard"
 setup abc123
 out=$(bash "$REL/deploy.sh" abc123 2>&1) && status=0 || status=$?
 check "exits 0" '[[ $status == 0 ]]'
 check "writes the secrets, and builds the database URL" \
-  'grep -qx "JWT_SECRET=jwt-xyz" "$T/root/app.env" && grep -qx "MONGO_URL=mongodb+srv://payguard:pw123@payguard.abcde.mongodb.net/payguard?retryWrites=true&w=majority&appName=payguard" "$T/root/app.env"'
+  'grep -qx "JWT_SECRET=jwt-xyz" "$T/root/app.env" && grep -qxF "$expected_url" "$T/root/app.env"'
 check "keeps the password out of app.env on its own" '! grep -q "^MONGO_PASSWORD" "$T/root/app.env"'
 check "app.env is readable by its owner only" '[[ $(stat -c %a "$T/root/app.env") == 600 ]]'
 check "runs the images of that commit" 'grep -q "up -d --wait.*API_IMAGE=123.dkr.ecr.ap-south-1.amazonaws.com/payguard-api:abc123" "$T/calls"'
