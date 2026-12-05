@@ -49,6 +49,18 @@ describe("state machine", () => {
 });
 
 describe("creating payment intents", () => {
+  it("refuses fields a caller doesn't get to set (mass assignment)", async () => {
+    await start();
+    const { key } = await merchantWithKey();
+
+    const res = await create(key, { amount: 50_000, status: "succeeded", merchantId: "x" });
+
+    expect(res.status).toBe(422);
+    expect(res.body.error.code).toBe("validation_error");
+    const list = await request(t.app).get("/v1/payment_intents").set(bearer(key));
+    expect(list.body.data).toHaveLength(0);
+  });
+
   it("creates one, in the key's mode, and records the event", async () => {
     await start();
     const { key } = await merchantWithKey();

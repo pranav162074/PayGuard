@@ -1,0 +1,75 @@
+# PayGuard on one machine: the API, Redis for its queues and rate limits, and Caddy in
+# front (HTTPS, the dashboard and the checkout). MongoDB is Atlas, outside the machine.
+# deploy.sh runs this with API_IMAGE, WEB_IMAGE and DOMAIN set, and app.env written from
+# SSM Parameter Store. Nothing here is published but ports 80 and 443.
+name: payguard
+
+x-hardened: &hardened
+  restart: unless-stopped
+  security_opt: ["no-new-privileges:true"]
+  logging:
+    driver: json-file
+    options: { max-size: "10m", max-file: "5" }
+
+services:
+  api:
+    <<: *hardened
+    image: ${API_IMAGE:?}
+    env_file: app.env
+    environment:
+      NODE_ENV: production
+      PORT: "4000"
+      REDIS_URL: redis://redis:6379/0
+      # Caddy is one proxy hop in front: the client's address (which the fraud rules use)
+      # is the last one it adds to X-Forwarded-For
+      TRUST_PROXY_HOPS: "1"
+      CORS_ORIGINS: https://${DOMAIN:?}
+      CHECKOUT_URL: https://pay.${DOMAIN:?}
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    depends_on:
+      redis: { condition: service_healthy }
+    # The image's HEALTHCHECK (/health/live); deploy.sh waits for it
+
+  redis:
+    <<: *hardened
+    image: redis:7.4-alpine
+    # BullMQ needs every key kept (noeviction); the append-only file keeps queued webhooks
+    # and rate-limit windows across a restart
+    command:
+      [
+        "redis-server",
+        "--appendonly",
+        "yes",
+        "--maxmemory",
+        "256mb",
+        "--maxmemory-policy",
+        "noeviction",
+      ]
+    volumes: [redis-data:/data]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  web:
+    <<: *hardened
+    image: ${WEB_IMAGE:?}
+    environment:
+      DOMAIN: ${DOMAIN:?}
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp" # HTTP/3
+    volumes:
+      - caddy-data:/data # certificates: kept, so a redeploy doesn't ask Let's Encrypt again
+      - caddy-config:/config
+    depends_on:
+      api: { condition: service_healthy }
+
+volumes:
+  redis-data:
+  caddy-data:
+  caddy-config:

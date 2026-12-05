@@ -1,0 +1,13 @@
+# Build contexts are the repository root; only sources and lockfiles go in
+**/node_modules
+**/dist
+**/coverage
+**/.env
+**/.env.*
+.git
+e2e/test-results
+e2e/playwright-report
+loadtest/results
+deploy/aws/terraform/.terraform
+deploy/aws/terraform/*.tfstate*
+*.log

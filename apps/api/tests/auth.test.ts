@@ -216,6 +216,23 @@ describe("refresh tokens", () => {
     expect(evil.body.error.code).toBe("forbidden_origin");
     expect(dashboard.status).toBe(200);
   });
+
+  it("refuse a cross-site browser request that sends no Origin", async () => {
+    t = await startTestApp();
+    const owner = await signup(t.app);
+    const post = (site: string) =>
+      request(t.app)
+        .post("/v1/auth/refresh")
+        .set("Cookie", owner.cookie)
+        .set("Sec-Fetch-Site", site);
+
+    const crossSite = await post("cross-site");
+    const sameOrigin = await post("same-origin");
+
+    expect(crossSite.status).toBe(403);
+    expect(crossSite.body.error.code).toBe("forbidden_origin");
+    expect(sameOrigin.status).toBe(200);
+  });
 });
 
 describe("logout", () => {

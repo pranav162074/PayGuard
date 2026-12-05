@@ -1,8 +1,8 @@
-import type { ClientSession, Connection } from "mongoose";
+import { Types, type ClientSession, type Connection } from "mongoose";
 
 import { ApiError } from "../errors.js";
 import { feeFor } from "../ledger/money.js";
-import { ensureAccounts, postEntry } from "../ledger/service.js";
+import { accountsFor, postEntry } from "../ledger/service.js";
 import { captureLines } from "../ledger/templates.js";
 import { payments as paymentsMetric } from "../observability/metrics.js";
 import { currentTraceparent } from "../observability/tracing.js";
@@ -10,6 +10,7 @@ import type { Models } from "../models/index.js";
 import type { PaymentIntent } from "./models.js";
 import { intentObject } from "./serialize.js";
 import { sourcesOf, type PaymentStatus } from "./stateMachine.js";
+import { ledgerKey, runTransaction } from "../db.js";
 
 export type PaymentDeps = { mongo: Connection; models: Models; feeBasisPoints: number };
 
@@ -99,7 +100,7 @@ export async function createIntent(
   >,
 ): Promise<PaymentIntent> {
   let created: PaymentIntent | undefined;
-  await deps.mongo.transaction(async (session) => {
+  await runTransaction(deps.mongo, async (session) => {
     const [doc] = await deps.models.PaymentIntent.create(
       [{ ...fields, status: "requires_payment" }],
       { session },
@@ -115,7 +116,7 @@ export async function createIntent(
 
 export async function cancelIntent(deps: PaymentDeps, intentId: string): Promise<PaymentIntent> {
   let result: PaymentIntent | undefined;
-  await deps.mongo.transaction(async (session) => {
+  await runTransaction(deps.mongo, async (session) => {
     result = await transition(deps.models, session, intentId, "canceled", {
       canceledAt: new Date(),
     });
@@ -135,7 +136,7 @@ export async function markProcessing(
   set: Record<string, unknown> = {},
 ): Promise<PaymentIntent> {
   let result: PaymentIntent | undefined;
-  await deps.mongo.transaction(async (session) => {
+  await runTransaction(deps.mongo, async (session) => {
     result = await transition(deps.models, session, intentId, "processing", set);
     await recordEvent(deps.models, session, result, "payment_intent.processing");
   });
@@ -149,7 +150,7 @@ export async function failIntent(
   reason: string,
 ): Promise<PaymentIntent> {
   let result: PaymentIntent | undefined;
-  await deps.mongo.transaction(async (session) => {
+  await runTransaction(deps.mongo, async (session) => {
     result = await transition(deps.models, session, intentId, "failed", { failureReason: reason });
     await recordEvent(deps.models, session, result, "payment_intent.payment_failed");
   });
@@ -176,40 +177,42 @@ export async function succeedIntent(
   const fee = feeFor(intent.amount, deps.feeBasisPoints);
   // Before the transaction: a transaction reads from a snapshot taken at its first read, so
   // accounts created inside it by another session wouldn't be visible to it
-  await ensureAccounts(deps.models, intent.merchantId, intent.mode, intent.currency);
+  await accountsFor(deps.models, intent.merchantId, intent.mode, intent.currency);
 
   let result: PaymentIntent | undefined;
-  await deps.mongo.transaction(async (session) => {
-    // The status change comes first: of two concurrent attempts, the second hits a write
-    // conflict on this document, MongoDB retries its transaction, and the retry finds the
-    // payment already succeeded (409) before it can post anything.
-    result = await transition(deps.models, session, intentId, "succeeded", {
-      ...set,
-      fee,
-      succeededAt: new Date(),
-    });
-    const { entry } = await postEntry(
-      deps,
-      {
-        merchantId: intent.merchantId,
-        mode: intent.mode,
-        currency: intent.currency,
-        description: `Payment ${intent._id}`,
-        idempotencyKey: `capture:${intent._id}`,
-        lines: captureLines(intent.amount, fee),
-        reference: { type: "payment_intent", id: intent._id },
-      },
-      { session },
-    );
-    const linked = await deps.models.PaymentIntent.findOneAndUpdate(
-      { _id: intentId },
-      { $set: { ledgerEntryId: entry._id } },
-      { session, returnDocument: "after" },
-    ).lean<PaymentIntent>();
-    if (!linked) throw new Error("Payment intent vanished mid-transaction");
-    result = linked;
-    await recordEvent(deps.models, session, result, "payment_intent.succeeded");
-  });
+  await runTransaction(
+    deps.mongo,
+    async (session) => {
+      const entryId = new Types.ObjectId();
+      // The status change comes first: of two concurrent attempts, the second hits a write
+      // conflict on this document, MongoDB retries its transaction, and the retry finds the
+      // payment already succeeded (409) before it can post anything.
+      result = await transition(deps.models, session, intentId, "succeeded", {
+        ...set,
+        fee,
+        succeededAt: new Date(),
+        ledgerEntryId: entryId,
+      });
+      await recordEvent(deps.models, session, result, "payment_intent.succeeded");
+      // The ledger last. Every payment of a merchant updates the same balances, so the time
+      // from that update to the commit is the time other payments must wait (or conflict and
+      // retry): writing the payment's own documents first keeps it short (loadtest/RESULTS.md)
+      await postEntry(
+        deps,
+        {
+          merchantId: intent.merchantId,
+          mode: intent.mode,
+          currency: intent.currency,
+          description: `Payment ${intent._id}`,
+          idempotencyKey: `capture:${intent._id}`,
+          lines: captureLines(intent.amount, fee),
+          reference: { type: "payment_intent", id: intent._id },
+        },
+        { session, entryId },
+      );
+    },
+    { serializeOn: ledgerKey(intent.merchantId, intent.mode) },
+  );
   counted(result as PaymentIntent);
   return result as PaymentIntent;
 }

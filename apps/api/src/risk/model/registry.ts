@@ -15,6 +15,7 @@ import type { Decision, ModelStatus } from "../models.js";
 import { predict, type Booster } from "./gbdt.js";
 import { topContributions, type ModelArtifact, type Thresholds } from "./trainer.js";
 import { FEATURE_SET } from "./vector.js";
+import { runTransaction } from "../../db.js";
 
 const CACHE_MS = 30_000;
 
@@ -104,7 +105,7 @@ export async function setStatus(
   version: string,
   status: ModelStatus,
 ): Promise<void> {
-  await models.RiskModel.db.transaction(async (session) => {
+  await runTransaction(models.RiskModel.db, async (session) => {
     const target = await models.RiskModel.findById(version).session(session);
     if (!target) throw new ApiError(404, "not_found", `No model ${version}`);
     if (target.status === status) return;

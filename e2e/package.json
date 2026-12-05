@@ -1,0 +1,15 @@
+{
+  "name": "@payguard/e2e",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "e2e": "playwright test",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.65.2",
+    "@types/node": "^22.20.5",
+    "tsx": "^4.23.15"
+  }
+}

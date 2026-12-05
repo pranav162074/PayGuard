@@ -2,13 +2,14 @@ import type { ClientSession } from "mongoose";
 
 import { ApiError } from "../errors.js";
 import { GatewayError, type RazorpayRefund } from "../gateway/razorpay.js";
-import { ensureAccounts, postEntry } from "../ledger/service.js";
+import { accountsFor, postEntry } from "../ledger/service.js";
 import { refundLines } from "../ledger/templates.js";
 import type { Models } from "../models/index.js";
 import { currentTraceparent } from "../observability/tracing.js";
 import type { CheckoutDeps } from "./checkout.js";
 import { newId, refundedOf, type PaymentIntent, type Refund, type RefundStatus } from "./models.js";
 import { intentObject, refundJson as refundObject } from "./serialize.js";
+import { ledgerKey, runTransaction } from "../db.js";
 
 /**
  * Refunds, safe under concurrency and partial failure.
@@ -114,83 +115,87 @@ export async function createRefund(
   // with test_actions, and then there's nothing at a gateway to refund
   const provider = intent.gateway?.paymentId ? "razorpay" : "none";
   if (provider === "razorpay") gatewayOrFail(deps, intent);
-  await ensureAccounts(deps.models, intent.merchantId, intent.mode, intent.currency);
+  await accountsFor(deps.models, intent.merchantId, intent.mode, intent.currency);
 
   const refundId = newId("re");
   let created: Refund | undefined;
-  await deps.mongo.transaction(async (session) => {
-    // 1. Reserve. Matches only while the rest of the payment covers this refund.
-    const reserved = await deps.models.PaymentIntent.findOneAndUpdate(
-      {
-        _id: intentId,
-        status: "succeeded",
-        $or: [
-          { amountRefunded: { $lte: intent.amount - amount } },
-          // Payments from before refunds existed: nothing refunded yet
-          { amountRefunded: { $exists: false } },
-        ],
-      },
-      { $inc: { amountRefunded: amount } },
-      { session, returnDocument: "after" },
-    ).lean<PaymentIntent>();
-    if (!reserved) {
-      const current = await deps.models.PaymentIntent.findById(intentId)
-        .session(session)
-        .lean<PaymentIntent>();
-      const left = current ? current.amount - refundedOf(current) : 0;
-      throw new ApiError(
-        422,
-        "amount_too_large",
-        `Only ${left} paise of this payment can still be refunded`,
-        { refundable: left },
-      );
-    }
-    const feeReturned = await feeShare(
-      deps.models,
-      session,
-      intent,
-      amount,
-      reserved.amountRefunded,
-    );
-
-    // 2. Take it out of the merchant's balance (refused if the balance can't cover it)
-    const { entry } = await postEntry(
-      deps,
-      {
-        merchantId: intent.merchantId,
-        mode: intent.mode,
-        currency: intent.currency,
-        description: `Refund ${refundId} of payment ${intent._id}`,
-        idempotencyKey: `refund:${refundId}`,
-        lines: refundLines(amount, feeReturned),
-        reference: { type: "refund", id: refundId },
-      },
-      { session },
-    );
-
-    // 3. The refund itself, and its event (the transactional outbox)
-    const [doc] = await deps.models.Refund.create(
-      [
+  await runTransaction(
+    deps.mongo,
+    async (session) => {
+      // 1. Reserve. Matches only while the rest of the payment covers this refund.
+      const reserved = await deps.models.PaymentIntent.findOneAndUpdate(
         {
-          _id: refundId,
+          _id: intentId,
+          status: "succeeded",
+          $or: [
+            { amountRefunded: { $lte: intent.amount - amount } },
+            // Payments from before refunds existed: nothing refunded yet
+            { amountRefunded: { $exists: false } },
+          ],
+        },
+        { $inc: { amountRefunded: amount } },
+        { session, returnDocument: "after" },
+      ).lean<PaymentIntent>();
+      if (!reserved) {
+        const current = await deps.models.PaymentIntent.findById(intentId)
+          .session(session)
+          .lean<PaymentIntent>();
+        const left = current ? current.amount - refundedOf(current) : 0;
+        throw new ApiError(
+          422,
+          "amount_too_large",
+          `Only ${left} paise of this payment can still be refunded`,
+          { refundable: left },
+        );
+      }
+      const feeReturned = await feeShare(
+        deps.models,
+        session,
+        intent,
+        amount,
+        reserved.amountRefunded,
+      );
+
+      // 2. Take it out of the merchant's balance (refused if the balance can't cover it)
+      const { entry } = await postEntry(
+        deps,
+        {
           merchantId: intent.merchantId,
           mode: intent.mode,
-          paymentIntentId: intent._id,
-          amount,
           currency: intent.currency,
-          feeReturned,
-          reason: input.reason,
-          note: input.note ?? null,
-          status: "pending",
-          gateway: { provider, refundId: null, checkedAt: null },
-          ledgerEntryId: entry._id,
+          description: `Refund ${refundId} of payment ${intent._id}`,
+          idempotencyKey: `refund:${refundId}`,
+          lines: refundLines(amount, feeReturned),
+          reference: { type: "refund", id: refundId },
         },
-      ],
-      { session },
-    );
-    created = (doc as unknown as { toObject: () => Refund }).toObject();
-    await recordEvent(deps.models, session, created, "refund.created");
-  });
+        { session },
+      );
+
+      // 3. The refund itself, and its event (the transactional outbox)
+      const [doc] = await deps.models.Refund.create(
+        [
+          {
+            _id: refundId,
+            merchantId: intent.merchantId,
+            mode: intent.mode,
+            paymentIntentId: intent._id,
+            amount,
+            currency: intent.currency,
+            feeReturned,
+            reason: input.reason,
+            note: input.note ?? null,
+            status: "pending",
+            gateway: { provider, refundId: null, checkedAt: null },
+            ledgerEntryId: entry._id,
+          },
+        ],
+        { session },
+      );
+      created = (doc as unknown as { toObject: () => Refund }).toObject();
+      await recordEvent(deps.models, session, created, "refund.created");
+    },
+    { serializeOn: ledgerKey(intent.merchantId, intent.mode) },
+  );
   const refund = created as Refund;
 
   if (provider === "none") return succeedRefund(deps, refund._id, {});
@@ -283,7 +288,7 @@ async function succeedRefund(
   refundId: string,
   set: Record<string, unknown>,
 ): Promise<Refund> {
-  await deps.mongo.transaction(async (session) => {
+  await runTransaction(deps.mongo, async (session) => {
     const done = await deps.models.Refund.findOneAndUpdate(
       { _id: refundId, status: "pending" },
       { $set: { ...set, status: "succeeded", succeededAt: new Date() } },
@@ -340,42 +345,46 @@ export async function failRefund(
   const original = await deps.models.LedgerEntry.findById(refund.ledgerEntryId).lean();
   if (!original) throw new Error(`Refund ${refundId} has no ledger entry`);
 
-  await deps.mongo.transaction(async (session) => {
-    const failed = await deps.models.Refund.findOneAndUpdate(
-      { _id: refundId, status: "pending" },
-      { $set: { status: "failed", failureReason: reason } },
-      { session, returnDocument: "after" },
-    ).lean<Refund>();
-    if (!failed) return;
-    await deps.models.PaymentIntent.updateOne(
-      { _id: failed.paymentIntentId },
-      { $inc: { amountRefunded: -failed.amount } },
-      { session },
-    );
-    const { entry } = await postEntry(
-      deps,
-      {
-        merchantId: original.merchantId,
-        mode: original.mode,
-        currency: original.currency,
-        description: `Refund ${refundId} failed: reversed`,
-        idempotencyKey: `reversal:${original._id.toString()}`,
-        lines: original.lines.map((line) => ({
-          account: line.accountCode,
-          direction: line.direction === "debit" ? "credit" : "debit",
-          amount: line.amount,
-        })),
-        reference: { type: "refund", id: refundId },
-      },
-      { session, reversalOf: original._id },
-    );
-    await deps.models.Refund.updateOne(
-      { _id: refundId },
-      { $set: { reversalEntryId: entry._id } },
-      { session },
-    );
-    await recordEvent(deps.models, session, failed, "refund.failed", { failure_reason: reason });
-  });
+  await runTransaction(
+    deps.mongo,
+    async (session) => {
+      const failed = await deps.models.Refund.findOneAndUpdate(
+        { _id: refundId, status: "pending" },
+        { $set: { status: "failed", failureReason: reason } },
+        { session, returnDocument: "after" },
+      ).lean<Refund>();
+      if (!failed) return;
+      await deps.models.PaymentIntent.updateOne(
+        { _id: failed.paymentIntentId },
+        { $inc: { amountRefunded: -failed.amount } },
+        { session },
+      );
+      const { entry } = await postEntry(
+        deps,
+        {
+          merchantId: original.merchantId,
+          mode: original.mode,
+          currency: original.currency,
+          description: `Refund ${refundId} failed: reversed`,
+          idempotencyKey: `reversal:${original._id.toString()}`,
+          lines: original.lines.map((line) => ({
+            account: line.accountCode,
+            direction: line.direction === "debit" ? "credit" : "debit",
+            amount: line.amount,
+          })),
+          reference: { type: "refund", id: refundId },
+        },
+        { session, reversalOf: original._id },
+      );
+      await deps.models.Refund.updateOne(
+        { _id: refundId },
+        { $set: { reversalEntryId: entry._id } },
+        { session },
+      );
+      await recordEvent(deps.models, session, failed, "refund.failed", { failure_reason: reason });
+    },
+    { serializeOn: ledgerKey(refund.merchantId, refund.mode) },
+  );
   return reloadRefund(deps.models, refundId);
 }
 

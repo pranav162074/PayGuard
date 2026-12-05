@@ -16,6 +16,7 @@ import { allowedOrigins } from "../middleware/origin.js";
 import { duplicateField, isDuplicateKey, parse } from "../validation.js";
 import type { RouteDeps } from "./deps.js";
 import { acceptInvitationBody, loginBody, signupBody } from "./schemas.js";
+import { runTransaction } from "../db.js";
 
 const FIFTEEN_MINUTES = 15 * 60;
 const HOUR = 60 * 60;
@@ -49,7 +50,7 @@ export function authRouter(deps: RouteDeps): Router {
     const merchantId = new Types.ObjectId();
     try {
       // All three or none: no user without a merchant, no merchant without an owner
-      await mongo.transaction(async (session) => {
+      await runTransaction(mongo, async (session) => {
         await models.User.create(
           [{ _id: userId, email: body.email, name: body.name, passwordHash }],
           { session },
@@ -204,7 +205,7 @@ export function authRouter(deps: RouteDeps): Router {
     }
 
     try {
-      await mongo.transaction(async (session) => {
+      await runTransaction(mongo, async (session) => {
         // Conditional, so the same invitation can't be accepted twice at once
         const claimed = await models.Invitation.updateOne(
           { _id: invitation._id, acceptedAt: null, revokedAt: null },

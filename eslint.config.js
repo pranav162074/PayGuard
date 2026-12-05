@@ -38,8 +38,13 @@ export default tseslint.config(
     languageOptions: { globals: globals.browser },
   },
   {
-    files: ["**/*.js"],
+    files: ["**/*.{js,mjs}"],
     ...tseslint.configs.disableTypeChecked,
+  },
+  {
+    // k6 scripts run in k6's own runtime, which provides __ENV
+    files: ["loadtest/*.js"],
+    languageOptions: { globals: { __ENV: "readonly" } },
   },
   prettier,
 );

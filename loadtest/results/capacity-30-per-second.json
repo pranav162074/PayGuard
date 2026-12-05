@@ -1,0 +1,33 @@
+{
+  "at": "2026-12-05T09:12:53.090Z",
+  "k6": {
+    "requests_per_second": 177.8,
+    "failed_rate": 0,
+    "dropped_iterations": 0,
+    "payments_succeeded": 1801,
+    "payments_blocked": 0,
+    "p95_ms": {
+      "create": 62.3,
+      "pay": 148.4,
+      "list": 43.4,
+      "get": 40.3
+    },
+    "p50_ms": {
+      "create": 13.8,
+      "pay": 36,
+      "list": 8,
+      "get": 7.3
+    },
+    "thresholds_passed": true
+  },
+  "server": {
+    "risk_decision_p95_ms": 15.2,
+    "risk_decision_p99_ms": 34.6,
+    "webhook_lag_p50_s": 6.1,
+    "webhook_lag_p95_s": 9.6,
+    "webhooks_delivered": 3602,
+    "webhook_queue_waiting_after": 0,
+    "outbox_pending_after": 0
+  },
+  "scenario": "10 merchants, 30 payments/s + 60 reads/s for 60 s, fresh database; code: this branch"
+}

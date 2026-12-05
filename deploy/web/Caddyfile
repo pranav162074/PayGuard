@@ -1,0 +1,55 @@
+# PayGuard's front door.
+#   https://{$DOMAIN}       the merchant dashboard, and the API (/v1, /health)
+#   https://pay.{$DOMAIN}   the hosted checkout customers see, and the API it calls
+# Two names, so the customer-facing checkout never shares an origin (or cookies) with the
+# dashboard. Caddy gets and renews both certificates by itself; port 80 only redirects.
+# DOMAIN defaults to localhost, where Caddy uses its own local certificate authority.
+# /metrics is never forwarded: Prometheus scrapes the API inside the machine.
+
+(security) {
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options nosniff
+		Referrer-Policy strict-origin-when-cross-origin
+		Permissions-Policy "camera=(), microphone=(), geolocation=()"
+		-Server
+	}
+}
+
+(api) {
+	@api path /v1/* /health/*
+	handle @api {
+		reverse_proxy {$API_UPSTREAM:api:4000}
+	}
+}
+
+{$DOMAIN:localhost} {
+	import security
+	import api
+	encode zstd gzip
+	handle {
+		header Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+		# Hashed asset names never change: cache them for a year; index.html never
+		@assets path /assets/*
+		header @assets Cache-Control "public, max-age=31536000, immutable"
+		header / Cache-Control "no-cache"
+		root * /srv/dashboard
+		try_files {path} /index.html
+		file_server
+	}
+}
+
+pay.{$DOMAIN:localhost} {
+	import security
+	import api
+	encode zstd gzip
+	handle {
+		# Razorpay's checkout: its script, the window it opens, and what that window calls
+		header Content-Security-Policy "default-src 'self'; script-src 'self' https://checkout.razorpay.com; frame-src https://api.razorpay.com https://checkout.razorpay.com; connect-src 'self' https://*.razorpay.com; style-src 'self' 'unsafe-inline'; img-src 'self' data: https://*.razorpay.com; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+		@assets path /assets/*
+		header @assets Cache-Control "public, max-age=31536000, immutable"
+		root * /srv/checkout
+		try_files {path} /index.html
+		file_server
+	}
+}

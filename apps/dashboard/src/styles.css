@@ -121,6 +121,13 @@ textarea {
   background: var(--panel);
   border-bottom: 1px solid var(--line);
 }
+.top nav {
+  display: flex;
+  gap: 1.25rem;
+}
+.top nav a[aria-current="page"] {
+  font-weight: 600;
+}
 .brand {
   font-weight: 700;
   color: var(--text);
